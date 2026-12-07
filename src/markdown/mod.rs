@@ -320,15 +320,32 @@ fn jobs(events: &[(Event, usize)], base: &Base, o: &LayoutOpts) -> Vec<Job> {
             .map(Job::Image)
     };
     let mut diagram: Option<(&str, String)> = None;
+    // inside <picture>: the <source> chosen for the theme
+    let mut picture: Option<Option<String>> = None;
     for (ev, _) in events {
         match ev {
             Event::Start(Tag::Image { dest_url, .. }) => jobs.extend(image(dest_url)),
             Event::Html(h) | Event::InlineHtml(h) => {
                 for t in html::tokenize(h) {
-                    if let Token::Open { name, attrs, .. } = t {
-                        if name == "img" {
-                            jobs.extend(Token::attr(&attrs, "src").and_then(image));
-                        }
+                    match t {
+                        Token::Open { name, attrs, .. } => match name.as_str() {
+                            "picture" => picture = Some(None),
+                            "source" => {
+                                if let Some(chosen @ None) = &mut picture {
+                                    *chosen = picture_source(&attrs, o.theme.dark);
+                                }
+                            }
+                            "img" => {
+                                let src = match &picture {
+                                    Some(Some(src)) => Some(src.as_str()),
+                                    _ => Token::attr(&attrs, "src"),
+                                };
+                                jobs.extend(src.and_then(image));
+                            }
+                            _ => {}
+                        },
+                        Token::Close(name) if name == "picture" => picture = None,
+                        _ => {}
                     }
                 }
             }
@@ -452,6 +469,10 @@ struct Renderer<'a> {
     /// Open `<sup>` (true) / `<sub>` (false) with where their text starts
     /// in `inline`.
     scripts: Vec<(bool, usize)>,
+    /// Open HTML `<blockquote>` elements.
+    html_quotes: usize,
+    /// Inside `<picture>`: the `<source>` chosen for the theme, if any.
+    picture: Option<Option<String>>,
 }
 
 struct HtmlTable {
@@ -496,6 +517,8 @@ impl<'a> Renderer<'a> {
             html_pre: false,
             html_table: None,
             scripts: Vec::new(),
+            html_quotes: 0,
+            picture: None,
         }
     }
 
@@ -1722,8 +1745,12 @@ impl<'a> Renderer<'a> {
             .unwrap_or(false);
         match name {
             "img" => {
+                let src = match &self.picture {
+                    Some(Some(src)) => Some(src.as_str()),
+                    _ => Token::attr(attrs, "src"),
+                };
                 let r = ImgRef {
-                    key: Token::attr(attrs, "src").and_then(|s| resolve(self.base, s)),
+                    key: src.and_then(|s| resolve(self.base, s)),
                     alt: Token::attr(attrs, "alt").unwrap_or("").to_string(),
                     width: parse_dim(Token::attr(attrs, "width")),
                     height: parse_dim(Token::attr(attrs, "height")),
@@ -1739,8 +1766,28 @@ impl<'a> Renderer<'a> {
             "br" => self.push_text("\n"),
             "sup" | "sub" if !self_closing => self.scripts.push((name == "sup", self.inline.len())),
             "hr" => self.event(Event::Rule),
-            "p" | "div" | "center" | "section" | "picture" | "figure" => {
-                if name == "picture" || name == "figure" {
+            "picture" if !self_closing => self.picture = Some(None),
+            "source" => {
+                if let Some(chosen @ None) = &mut self.picture {
+                    *chosen = picture_source(attrs, self.t.dark);
+                }
+            }
+            "blockquote" if !self_closing => {
+                self.html_quotes += 1;
+                self.start(Tag::BlockQuote(None));
+            }
+            "video" | "audio" | "iframe" => self.html_media(name, attrs),
+            "mark" => {
+                let bg = self.t.search_bg;
+                self.html_style(name, |s| s.bg = Some(bg));
+            }
+            "small" => self.html_style(name, |s| s.dim = true),
+            "q" => {
+                self.push_text("“");
+                self.html_style(name, |_| {});
+            }
+            "p" | "div" | "center" | "section" | "figure" => {
+                if name == "figure" {
                     return;
                 }
                 self.flush_inline();
@@ -1768,10 +1815,10 @@ impl<'a> Renderer<'a> {
                 self.links.push(target);
             }
             "b" | "strong" => self.html_style(name, |s| s.bold = true),
-            "i" | "em" => self.html_style(name, |s| s.italic = true),
+            "i" | "em" | "var" | "cite" | "dfn" => self.html_style(name, |s| s.italic = true),
             "s" | "del" | "strike" => self.html_style(name, |s| s.strike = true),
             "u" | "ins" => self.html_style(name, |s| s.underline = true),
-            "code" | "kbd" | "samp" if !self.html_pre => {
+            "code" | "kbd" | "samp" | "tt" if !self.html_pre => {
                 let bg = self.t.inline_code_bg;
                 self.html_style(name, |s| s.bg = Some(bg));
             }
@@ -1844,6 +1891,43 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// `<video>`, `<audio>`, `<iframe>`: a line with a link to the source.
+    fn html_media(&mut self, name: &str, attrs: &[(String, String)]) {
+        let Some(src) = Token::attr(attrs, "src").filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        let label = Token::attr(attrs, "title")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let path = src.split(['?', '#']).next().unwrap_or(src);
+                let file = path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(path);
+                match name {
+                    "iframe" => src.split('/').nth(2).unwrap_or(src).to_string(),
+                    _ => file.to_string(),
+                }
+            });
+        let icon = if name == "iframe" { "⧉ " } else { "▶ " };
+        self.flush_inline();
+        self.block_gap();
+        let target = link_target(self.base, src);
+        let (muted, link) = (self.t.muted, self.t.link);
+        self.inline
+            .push(Inline::Text(Span::new(icon, Style::fg(muted))));
+        self.inline.push(Inline::Text(Span::new(
+            label,
+            Style {
+                fg: Some(link),
+                link: target,
+                ..Default::default()
+            },
+        )));
+        self.flush_inline();
+    }
+
     /// `</sup>` / `</sub>`: the text since the opening tag in Unicode
     /// super-/subscript letters, or muted where those do not exist for it.
     fn end_script(&mut self, sup: bool) {
@@ -1900,6 +1984,17 @@ impl<'a> Renderer<'a> {
             }
             "code" if self.html_pre => {}
             "sup" | "sub" => self.end_script(name == "sup"),
+            "picture" => self.picture = None,
+            "blockquote" if self.html_quotes > 0 => {
+                self.html_quotes -= 1;
+                if matches!(self.blocks.last(), Some(Block::Quote { .. })) {
+                    self.end(TagEnd::BlockQuote(None));
+                }
+            }
+            "q" if self.html_styles.last().is_some_and(|s| s == "q") => {
+                self.push_text("”");
+                self.close_html_style(name);
+            }
             "li" if self.html_lists > 0 => {
                 if matches!(self.blocks.last(), Some(Block::Item { .. })) {
                     self.end(TagEnd::Item);
@@ -1964,6 +2059,19 @@ impl<'a> Renderer<'a> {
         }
         self.doc
     }
+}
+
+/// The image of a `<picture>` `<source>` meant for this theme: one whose
+/// `media` asks for `prefers-color-scheme` dark or light.
+fn picture_source(attrs: &[(String, String)], dark: bool) -> Option<String> {
+    let media = Token::attr(attrs, "media")?.to_ascii_lowercase();
+    if !media.contains("prefers-color-scheme") || media.contains("dark") != dark {
+        return None;
+    }
+    // srcset: "a.png 1x, b.png 2x": the first candidate
+    let srcset = Token::attr(attrs, "srcset")?;
+    let first = srcset.split(',').next()?.split_whitespace().next()?;
+    Some(first.to_string())
 }
 
 /// Width of the widest line of the spans (cells may hold line breaks;
@@ -2297,6 +2405,55 @@ mod tests {
         );
         // stray closing tags change nothing
         assert_eq!(render("</ul></li> text\n", 40), ["text"]);
+    }
+
+    #[test]
+    fn html_inline_and_media() {
+        let rows = render(
+            "a <mark>m</mark> <small>s</small> <q>q</q> <var>v</var> <tt>t</tt>\n\n<blockquote>\nquoted <b>text</b>\n</blockquote>\n\n<video src=\"https://x.io/a/demo.mp4?raw=1\"></video>\n\n<iframe src=\"https://www.youtube.com/embed/xyz\"></iframe>\n\n</blockquote></q> end\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            [
+                "a m s “q” v t",
+                "",
+                "▎ quoted text",
+                "",
+                "▶ demo.mp4",
+                "",
+                "⧉ www.youtube.com",
+                "end"
+            ]
+        );
+    }
+
+    #[test]
+    fn picture_source_follows_theme() {
+        let md = "<picture>\n<source media=\"(prefers-color-scheme: light)\" srcset=\"light.png\">\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 1x, dark2.png 2x\">\n<img src=\"fallback.png\">\n</picture>\n\n<img src=\"after.png\">\n";
+        for (dark, want) in [(true, "dark.png"), (false, "light.png")] {
+            let theme = Theme::new(dark);
+            let o = LayoutOpts {
+                width: 40,
+                fg: Rgb(255, 255, 255),
+                cell: (10.0, 20.0),
+                theme: &theme,
+                text_sizing: false,
+                graphics: true,
+                offline: true,
+                wait: true,
+                max_img_h: 400.0,
+            };
+            let (events, _) = parse(md);
+            let found: Vec<String> = jobs(&events, &Base::Dir("/r".into()), &o)
+                .into_iter()
+                .filter_map(|j| match j {
+                    Job::Image(k) => Some(k.rsplit('/').next().unwrap_or("").to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(found, [want, "after.png"]);
+        }
     }
 
     #[test]
