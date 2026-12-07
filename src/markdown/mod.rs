@@ -325,11 +325,17 @@ fn jobs(events: &[(Event, usize)], base: &Base, o: &LayoutOpts) -> Vec<Job> {
     for (ev, _) in events {
         match ev {
             Event::Start(Tag::Image { dest_url, .. }) => jobs.extend(image(dest_url)),
+            // as in the renderer: an unclosed <picture> ends with its HTML
+            Event::End(TagEnd::HtmlBlock | TagEnd::Paragraph) => picture = None,
             Event::Html(h) | Event::InlineHtml(h) => {
                 for t in html::tokenize(h) {
                     match t {
-                        Token::Open { name, attrs, .. } => match name.as_str() {
-                            "picture" => picture = Some(None),
+                        Token::Open {
+                            name,
+                            attrs,
+                            self_closing,
+                        } => match name.as_str() {
+                            "picture" if !self_closing => picture = Some(None),
                             "source" => {
                                 if let Some(chosen @ None) = &mut picture {
                                     *chosen = picture_source(&attrs, o.theme.dark);
@@ -460,8 +466,8 @@ struct Renderer<'a> {
     checkboxes: Vec<(usize, u32, bool)>,
     /// Open HTML `<dd>` elements (each one is an indented block).
     html_dd: usize,
-    /// Open HTML `<ul>`/`<ol>` elements.
-    html_lists: usize,
+    /// Open HTML `<ul>`/`<ol>` elements: the block depth each started at.
+    html_lists: Vec<usize>,
     /// Inside an HTML `<pre>`: text goes verbatim into `code`.
     html_pre: bool,
     /// The HTML `<table>` being collected (into `table`).
@@ -469,8 +475,10 @@ struct Renderer<'a> {
     /// Open `<sup>` (true) / `<sub>` (false) with where their text starts
     /// in `inline`.
     scripts: Vec<(bool, usize)>,
-    /// Open HTML `<blockquote>` elements.
-    html_quotes: usize,
+    /// Open HTML `<blockquote>` elements: the block depth each started at.
+    html_quotes: Vec<usize>,
+    /// A `<video>`/`<audio>` without `src`, waiting for its `<source>`.
+    media: Option<String>,
     /// Inside `<picture>`: the `<source>` chosen for the theme, if any.
     picture: Option<Option<String>>,
 }
@@ -483,6 +491,19 @@ struct HtmlTable {
     row_th: bool,
     /// Tables nested inside this one, flattened into its cells.
     nested: usize,
+    /// Markdown containers (lists, quotes, tables) open inside a cell,
+    /// flattened into it.
+    md_open: usize,
+}
+
+/// Where an HTML tag inside a table is.
+enum CellCtx {
+    /// In a table nested in an HTML table cell.
+    Nested,
+    /// In an HTML table: inside a cell or between cells.
+    Html { in_cell: bool },
+    /// In a cell of a Markdown table.
+    Pipe,
 }
 
 impl<'a> Renderer<'a> {
@@ -513,11 +534,12 @@ impl<'a> Renderer<'a> {
             no_gap: false,
             checkboxes: Vec::new(),
             html_dd: 0,
-            html_lists: 0,
+            html_lists: Vec::new(),
             html_pre: false,
             html_table: None,
             scripts: Vec::new(),
-            html_quotes: 0,
+            html_quotes: Vec::new(),
+            media: None,
             picture: None,
         }
     }
@@ -605,7 +627,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn block_gap(&mut self) {
-        if self.html_table.is_some() {
+        if self.table.is_some() {
             return;
         }
         if std::mem::take(&mut self.no_gap) {
@@ -721,16 +743,41 @@ impl<'a> Renderer<'a> {
     }
 
     fn start(&mut self, tag: Tag) {
-        if self.html_table.is_some() {
-            // Markdown blocks inside an HTML table cell: new lines in the cell
-            match tag {
-                Tag::Paragraph => return self.html_cell_break(""),
-                Tag::Item => return self.html_cell_break("• "),
-                Tag::List(_) => return,
-                Tag::Heading { .. } => self.html_cell_break(""),
-                _ => {}
+        if let Some(t) = &mut self.html_table {
+            if t.cell.is_some() || t.nested > 0 {
+                // Markdown blocks inside an HTML table cell: lines of the cell
+                let lead = match tag {
+                    Tag::Paragraph => return self.html_cell_break(""),
+                    Tag::Heading { .. } => return self.start_cell_heading(tag),
+                    Tag::Item => "• ",
+                    Tag::TableCell => " ",
+                    Tag::List(_)
+                    | Tag::BlockQuote(_)
+                    | Tag::Table(_)
+                    | Tag::TableHead
+                    | Tag::TableRow => "",
+                    _ => return self.start_block(tag),
+                };
+                t.md_open += 1;
+                if lead == " " {
+                    return self.push_text(lead);
+                }
+                return self.html_cell_break(lead);
+            }
+            if is_block(&tag) {
+                // Markdown after an unclosed <table>: the table ends here
+                self.html_table_end();
             }
         }
+        self.start_block(tag)
+    }
+
+    fn start_cell_heading(&mut self, tag: Tag) {
+        self.html_cell_break("");
+        self.start_block(tag)
+    }
+
+    fn start_block(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph => {
                 self.flush_inline();
@@ -874,11 +921,32 @@ impl<'a> Renderer<'a> {
     }
 
     fn end(&mut self, tag: TagEnd) {
-        if self.html_table.is_some() && matches!(tag, TagEnd::List(_) | TagEnd::Item) {
-            return;
+        let container = matches!(
+            tag,
+            TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::BlockQuote(_)
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell
+                | TagEnd::FootnoteDefinition
+        );
+        if let Some(t) = self.html_table.as_mut().filter(|_| container) {
+            if t.md_open > 0 {
+                // flattened into the cell when it started
+                t.md_open -= 1;
+                return;
+            }
+            // a container from outside ends: so does the unclosed <table>
+            self.html_table_end();
         }
         match tag {
-            TagEnd::Paragraph => self.flush_inline(),
+            TagEnd::Paragraph => {
+                self.close_pre();
+                self.picture = None;
+                self.flush_inline();
+            }
             TagEnd::Heading(_) => self.end_heading(),
             TagEnd::BlockQuote(_) => {
                 self.flush_inline();
@@ -887,10 +955,18 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::CodeBlock | TagEnd::MetadataBlock(_) => {
                 if let Some((lang, text)) = self.code.take() {
-                    self.code_block(&lang, &text);
+                    if self.table.is_some() {
+                        self.code_in_cell(&text);
+                    } else {
+                        self.code_block(&lang, &text);
+                    }
                 }
             }
-            TagEnd::HtmlBlock => self.flush_inline(),
+            TagEnd::HtmlBlock => {
+                self.close_pre();
+                self.picture = None;
+                self.flush_inline();
+            }
             TagEnd::List(_) => {
                 self.flush_inline();
                 self.blocks.pop();
@@ -1032,73 +1108,138 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// A tag inside an HTML table; true if it is handled here. Cells hold
-    /// inline content only: block tags inside them become line breaks.
+    /// Where a tag is relative to a table being collected, if one is.
+    fn cell_ctx(&self) -> Option<CellCtx> {
+        match &self.html_table {
+            Some(t) if t.nested > 0 => Some(CellCtx::Nested),
+            Some(t) => Some(CellCtx::Html {
+                in_cell: t.cell.is_some(),
+            }),
+            None if self.table.is_some() => Some(CellCtx::Pipe),
+            None => None,
+        }
+    }
+
+    /// A tag inside a table (HTML or Markdown); true if it is handled here.
+    /// Cells hold inline content only: block tags in them become line breaks.
     fn html_table_open(&mut self, name: &str) -> bool {
-        let Some(t) = &mut self.html_table else {
+        let Some(ctx) = self.cell_ctx() else {
             return false;
         };
-        let in_cell = t.cell.is_some();
-        if t.nested > 0 {
-            match name {
-                "table" => t.nested += 1,
-                "tr" => self.html_cell_break(""),
-                "td" | "th" => self.push_text(" "),
-                _ => return false,
+        let in_cell = match ctx {
+            CellCtx::Html { in_cell } => match name {
+                "table" if in_cell => {
+                    if let Some(t) = &mut self.html_table {
+                        t.nested += 1;
+                    }
+                    self.html_cell_break("");
+                    return true;
+                }
+                "tr" | "thead" | "tbody" | "tfoot" => {
+                    self.html_row_close();
+                    return true;
+                }
+                "td" | "th" => {
+                    self.html_cell_open(name == "th");
+                    return true;
+                }
+                _ => in_cell,
+            },
+            // a table inside a cell: its rows and cells flatten into the cell
+            CellCtx::Nested | CellCtx::Pipe => {
+                match name {
+                    "table" => {
+                        if let Some(t) = &mut self.html_table {
+                            t.nested += 1;
+                        }
+                        self.html_cell_break("");
+                    }
+                    "tr" => self.html_cell_break(""),
+                    "td" | "th" => self.push_text(" "),
+                    _ => return self.cell_block_open(name),
+                }
+                return true;
             }
-            return true;
-        }
+        };
+        // anything between cells (<caption>, whitespace) is dropped
+        !in_cell || self.cell_block_open(name)
+    }
+
+    /// Block tags in a cell; true if handled.
+    fn cell_block_open(&mut self, name: &str) -> bool {
         match name {
-            "table" if in_cell => {
-                t.nested += 1;
-                self.html_cell_break("");
-            }
-            "tr" | "thead" | "tbody" | "tfoot" => self.html_row_close(),
-            "td" | "th" => self.html_cell_open(name == "th"),
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_cell => {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.html_cell_break("");
                 self.html_style(name, |s| s.bold = true);
             }
             "p" | "div" | "center" | "section" | "ul" | "ol" | "dl" | "dt" | "dd" | "pre"
-            | "blockquote" | "details" | "summary" | "hr"
-                if in_cell =>
-            {
-                self.html_cell_break("")
-            }
-            "li" if in_cell => self.html_cell_break("• "),
-            // inline content of a cell
-            _ if in_cell => return false,
-            // anything between cells (<thead>, <caption>, whitespace) is dropped
-            _ => {}
+            | "blockquote" | "details" | "summary" | "hr" | "figure" | "video" | "audio"
+            | "iframe" => self.html_cell_break(""),
+            "li" => self.html_cell_break("• "),
+            _ => return false,
         }
         true
     }
 
     fn html_table_close(&mut self, name: &str) -> bool {
-        let Some(t) = &mut self.html_table else {
+        let Some(ctx) = self.cell_ctx() else {
             return false;
         };
-        let in_cell = t.cell.is_some();
-        if t.nested > 0 {
-            match name {
-                "table" => t.nested -= 1,
-                "tr" | "td" | "th" => {}
-                _ => return false,
-            }
-            return true;
-        }
+        let in_cell = match ctx {
+            CellCtx::Html { in_cell } => match name {
+                "table" => {
+                    self.html_table_end();
+                    return true;
+                }
+                "tr" | "thead" | "tbody" | "tfoot" => {
+                    self.html_row_close();
+                    return true;
+                }
+                "td" | "th" => {
+                    self.html_cell_close();
+                    return true;
+                }
+                _ => in_cell,
+            },
+            CellCtx::Nested | CellCtx::Pipe => match name {
+                "table" => {
+                    if let Some(t) = &mut self.html_table {
+                        t.nested -= 1;
+                    }
+                    return true;
+                }
+                "tr" | "td" | "th" => return true,
+                _ => true,
+            },
+        };
+        !in_cell || self.cell_block_close(name)
+    }
+
+    fn cell_block_close(&mut self, name: &str) -> bool {
         match name {
-            "table" => self.html_table_end(),
-            "tr" | "thead" | "tbody" | "tfoot" => self.html_row_close(),
-            "td" | "th" => self.html_cell_close(),
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_cell => self.close_html_style(name),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.close_html_style(name),
             "p" | "div" | "center" | "section" | "ul" | "ol" | "dl" | "dt" | "dd" | "pre"
-            | "blockquote" | "details" | "summary" | "li"
-                if in_cell => {}
-            _ if in_cell => return false,
-            _ => {}
+            | "blockquote" | "details" | "summary" | "li" | "figure" | "video" | "audio"
+            | "iframe" => {}
+            _ => return false,
         }
         true
+    }
+
+    /// A code block inside a table cell: its lines, as code, in the cell.
+    fn code_in_cell(&mut self, text: &str) {
+        self.html_cell_break("");
+        let bg = self.t.inline_code_bg;
+        self.push_style(|s| s.bg = Some(bg));
+        self.in_code_span = true;
+        for (i, line) in text.trim_end_matches('\n').split('\n').enumerate() {
+            if i > 0 {
+                self.push_text("\n");
+            }
+            self.push_text(line);
+        }
+        self.in_code_span = false;
+        self.pop_style();
     }
 
     /// Start a new line in the cell (if it has text) and add `lead`.
@@ -1143,8 +1284,8 @@ impl<'a> Renderer<'a> {
         let Some(level) = self.heading.take() else {
             return;
         };
-        if self.html_table.is_some() {
-            // a heading in an HTML table cell: bold text in the cell
+        if self.table.is_some() {
+            // a heading in a table cell: bold text in the cell
             self.pop_style();
             return;
         }
@@ -1260,7 +1401,7 @@ impl<'a> Renderer<'a> {
     // -- inline flow --------------------------------------------------------
 
     fn flush_inline(&mut self) {
-        if self.heading.is_some() || self.html_table.is_some() {
+        if self.heading.is_some() || self.table.is_some() {
             return;
         }
         let items = std::mem::take(&mut self.inline);
@@ -1719,11 +1860,15 @@ impl<'a> Renderer<'a> {
     }
 
     fn html_open(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
-        if self.html_table.is_some() {
+        if self_closing && STYLE_TAGS.contains(&name) {
+            // `<b/>`, `<q/>`: nothing opens, so nothing must stay open
+            return;
+        }
+        if self.table.is_some() {
             if self.html_table_open(name) {
                 return;
             }
-        } else if name == "table" && !self_closing && self.table.is_none() {
+        } else if name == "table" && !self_closing {
             self.flush_inline();
             self.block_gap();
             self.table = Some(Table {
@@ -1737,6 +1882,7 @@ impl<'a> Renderer<'a> {
                 row_open: false,
                 row_th: true,
                 nested: 0,
+                md_open: 0,
             });
             return;
         }
@@ -1770,11 +1916,17 @@ impl<'a> Renderer<'a> {
             "source" => {
                 if let Some(chosen @ None) = &mut self.picture {
                     *chosen = picture_source(attrs, self.t.dark);
+                } else if let Some(media) = self.media.take() {
+                    self.html_media(&media, attrs);
                 }
             }
             "blockquote" if !self_closing => {
-                self.html_quotes += 1;
+                self.html_quotes.push(self.blocks.len());
                 self.start(Tag::BlockQuote(None));
+            }
+            "video" | "audio" if !self_closing && Token::attr(attrs, "src").is_none() => {
+                // the file comes in a <source> inside
+                self.media = Some(name.to_string());
             }
             "video" | "audio" | "iframe" => self.html_media(name, attrs),
             "mark" => {
@@ -1853,14 +2005,13 @@ impl<'a> Renderer<'a> {
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(1)
                 });
-                self.html_lists += 1;
+                self.html_lists.push(self.blocks.len());
                 self.start(Tag::List(start));
             }
-            "li" if self.html_lists > 0 => {
+            "li" if !self.html_lists.is_empty() => {
                 // `</li>` is optional: a new item ends the previous one
-                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
-                    self.end(TagEnd::Item);
-                }
+                let list = self.html_lists[self.html_lists.len() - 1];
+                self.close_blocks_to(list + 1);
                 if matches!(self.blocks.last(), Some(Block::List { .. })) {
                     self.start(Tag::Item);
                 }
@@ -1962,7 +2113,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn html_close(&mut self, name: &str) {
-        if self.html_table.is_some() && self.html_table_close(name) {
+        if self.table.is_some() && self.html_table_close(name) {
             return;
         }
         match name {
@@ -1974,40 +2125,26 @@ impl<'a> Renderer<'a> {
                 self.end_heading();
                 self.center.pop();
             }
-            "pre" if self.html_pre => {
-                self.html_pre = false;
-                if let Some((lang, text)) = self.code.take() {
-                    // a newline right after <pre> is not content
-                    let text = text.strip_prefix('\n').unwrap_or(&text);
-                    self.code_block(&lang, text);
-                }
-            }
+            "pre" => self.close_pre(),
             "code" if self.html_pre => {}
             "sup" | "sub" => self.end_script(name == "sup"),
             "picture" => self.picture = None,
-            "blockquote" if self.html_quotes > 0 => {
-                self.html_quotes -= 1;
-                if matches!(self.blocks.last(), Some(Block::Quote { .. })) {
-                    self.end(TagEnd::BlockQuote(None));
-                }
+            "video" | "audio" => self.media = None,
+            "blockquote" if !self.html_quotes.is_empty() => {
+                let depth = self.html_quotes[self.html_quotes.len() - 1];
+                self.close_blocks_to(depth);
             }
             "q" if self.html_styles.last().is_some_and(|s| s == "q") => {
                 self.push_text("”");
                 self.close_html_style(name);
             }
-            "li" if self.html_lists > 0 => {
-                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
-                    self.end(TagEnd::Item);
-                }
+            "li" if !self.html_lists.is_empty() => {
+                let list = self.html_lists[self.html_lists.len() - 1];
+                self.close_blocks_to(list + 1);
             }
-            "ul" | "ol" if self.html_lists > 0 => {
-                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
-                    self.end(TagEnd::Item);
-                }
-                if matches!(self.blocks.last(), Some(Block::List { .. })) {
-                    self.end(TagEnd::List(name == "ol"));
-                }
-                self.html_lists -= 1;
+            "ul" | "ol" if !self.html_lists.is_empty() => {
+                let depth = self.html_lists[self.html_lists.len() - 1];
+                self.close_blocks_to(depth);
             }
             "summary" | "dt" | "li" | "tr" | "details" | "ul" | "ol" | "table" | "dl" => {
                 if name == "summary" || name == "dt" {
@@ -2026,6 +2163,37 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Close the blocks (items, lists, quotes) above `depth`, also those
+    /// whose HTML end tag is missing, and forget the HTML ones among them.
+    fn close_blocks_to(&mut self, depth: usize) {
+        while self.blocks.len() > depth {
+            match self.blocks.last() {
+                Some(Block::Item { .. }) => self.end(TagEnd::Item),
+                Some(Block::List { next, .. }) => {
+                    let ordered = next.is_some();
+                    self.end(TagEnd::List(ordered));
+                }
+                Some(Block::Quote { .. }) => self.end(TagEnd::BlockQuote(None)),
+                None => break,
+            }
+        }
+        let n = self.blocks.len();
+        self.html_lists.retain(|&d| d < n);
+        self.html_quotes.retain(|&d| d < n);
+    }
+
+    /// End an open `<pre>`: at `</pre>`, or where its HTML ends without one.
+    fn close_pre(&mut self) {
+        if !std::mem::take(&mut self.html_pre) {
+            return;
+        }
+        if let Some((lang, text)) = self.code.take() {
+            // a newline right after <pre> is not content
+            let text = text.strip_prefix('\n').unwrap_or(&text);
+            self.code_block(&lang, text);
+        }
+    }
+
     fn close_html_style(&mut self, name: &str) {
         if self.html_styles.last().map(|s| s == name).unwrap_or(false) {
             self.html_styles.pop();
@@ -2040,6 +2208,7 @@ impl<'a> Renderer<'a> {
         if self.html_table.is_some() {
             self.html_table_end();
         }
+        self.close_pre();
         self.flush_inline();
         let (cw, ch) = self.o.cell;
         let (w, h) = ((cw * 2.0).round() as u32, ch.round() as u32);
@@ -2059,6 +2228,26 @@ impl<'a> Renderer<'a> {
         }
         self.doc
     }
+}
+
+/// Tags that only style their content (a self-closing one does nothing).
+const STYLE_TAGS: &[&str] = &[
+    "a", "b", "strong", "i", "em", "var", "cite", "dfn", "s", "del", "strike", "u", "ins", "code",
+    "kbd", "samp", "tt", "mark", "small", "q", "sup", "sub",
+];
+
+/// A Markdown block that cannot be part of an HTML table between its cells.
+fn is_block(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::List(_)
+            | Tag::Table(_)
+            | Tag::DefinitionList
+    )
 }
 
 /// The image of a `<picture>` `<source>` meant for this theme: one whose
@@ -2429,6 +2618,57 @@ mod tests {
     }
 
     #[test]
+    fn markdown_and_html_inside_table_cells() {
+        // a pipe table and a code block inside HTML cells stay in their cells
+        let rows = render(
+            "<table><tr><td>a</td><td>b</td></tr><tr><td>\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n</td><td>\n\n```rust\nfn f() {}\n```\n\n</td></tr></table>\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            [
+                "╭─────┬───────────╮",
+                "│ a   │ b         │",
+                "│ x y │ fn f() {} │",
+                "│ 1 2 │           │",
+                "╰─────┴───────────╯",
+            ]
+        );
+        // HTML lists and <pre> inside pipe table cells
+        let rows = render(
+            "| a | b |\n|---|---|\n| <ul><li>x</li><li>z</li></ul> | <pre>p</pre> |\n",
+            40,
+        );
+        assert_eq!(rows[3], "│ • x │ p │");
+        assert_eq!(rows[4], "│ • z │   │");
+    }
+
+    #[test]
+    fn unclosed_html_ends_where_its_html_ends() {
+        let rows = render("Para with <pre> inline\n\n# Heading\n\nMore\n", 40);
+        assert!(rows.iter().any(|r| r.trim() == "inline"));
+        assert!(rows.contains(&"Heading".to_string()));
+        assert_eq!(rows.last().unwrap(), "More");
+        // a table left open ends at the next Markdown block...
+        let rows = render("<table>\n<tr><td>a</td></tr>\n\nafter\n", 40);
+        assert_eq!(rows, ["╭───╮", "│ a │", "╰───╯", "", "after"]);
+        // ...but not at a blank line between its rows
+        let rows = render(
+            "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>\n",
+            40,
+        );
+        assert_eq!(rows, ["╭───╮", "│ a │", "│ b │", "╰───╯"]);
+        // misnested: </blockquote> also closes the list left open in it
+        let rows = render("<blockquote>\n<ul><li>x\n</blockquote>\n\nAfter\n", 40);
+        assert_eq!(rows, ["▎ • x", "", "After"]);
+        // self-closing style tags leave nothing open
+        assert_eq!(render("a <q/> <b/>x <a/>y\n", 40), ["a x y"]);
+        // <video> with its file in <source>
+        let rows = render("<video controls><source src=\"x.mp4\"></video>\n", 40);
+        assert_eq!(rows, ["▶ x.mp4"]);
+    }
+
+    #[test]
     fn picture_source_follows_theme() {
         let md = "<picture>\n<source media=\"(prefers-color-scheme: light)\" srcset=\"light.png\">\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 1x, dark2.png 2x\">\n<img src=\"fallback.png\">\n</picture>\n\n<img src=\"after.png\">\n";
         for (dark, want) in [(true, "dark.png"), (false, "light.png")] {
@@ -2454,6 +2694,29 @@ mod tests {
                 .collect();
             assert_eq!(found, [want, "after.png"]);
         }
+        // an unclosed <picture> ends with its HTML block: later images keep their own src
+        let theme = Theme::new(true);
+        let o = LayoutOpts {
+            width: 40,
+            fg: Rgb(255, 255, 255),
+            cell: (10.0, 20.0),
+            theme: &theme,
+            text_sizing: false,
+            graphics: true,
+            offline: true,
+            wait: true,
+            max_img_h: 400.0,
+        };
+        let md = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"a.png\">\n\ntext\n\n<img src=\"logo.png\">\n";
+        let (events, _) = parse(md);
+        let found: Vec<String> = jobs(&events, &Base::Dir("/r".into()), &o)
+            .into_iter()
+            .filter_map(|j| match j {
+                Job::Image(k) => Some(k.rsplit('/').next().unwrap_or("").to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, ["d.png", "logo.png"]);
     }
 
     #[test]
