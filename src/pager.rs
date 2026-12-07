@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 
-use crate::app::{
-    is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS, MOUSE_TO_APP, MOUSE_TO_TERMINAL,
-};
+use crate::app::{doc_mouse, is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS, MOUSE_TO_APP};
 use crate::doc::{render_text, Doc, DocImage, Row};
 use crate::kitty::placeholder_row;
 use crate::term::WinSize;
@@ -43,7 +41,7 @@ pub trait Source {
 const HELP: &[(&str, &str)] = &[
     ("j / k / ↓ / ↑", "scroll line"),
     ("wheel", "scroll"),
-    ("mouse drag", "select text (copy with ⌘C / Ctrl+Shift+C)"),
+    ("mouse drag", "select text (Shift+drag in tmux; copy with ⌘C / Ctrl+Shift+C)"),
     ("space / b", "page down / up"),
     ("d / u", "half page down / up"),
     ("g / G", "top / bottom"),
@@ -207,8 +205,9 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
         ctx.theme = Theme::for_bg(dark, ctx.caps.dark);
     }
     let ctx = &mut ctx;
-    // Native text selection: the terminal handles the mouse in documents.
-    ctx.write(MOUSE_TO_TERMINAL);
+    // Native text selection: the terminal handles the mouse in documents
+    // (except the wheel inside tmux, see `doc_mouse`).
+    ctx.write(doc_mouse(ctx));
     let mut ws = ctx.size();
     let mut doc = src.layout(ctx, ws);
     let mut first_draw = true;
@@ -379,7 +378,7 @@ fn edit(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State) -> Strin
     let result = crate::app::edit_file(&path);
     // Entering the screen again turned app mouse mode on; documents leave
     // the mouse to the terminal (native selection).
-    ctx.write(MOUSE_TO_TERMINAL);
+    ctx.write(doc_mouse(ctx));
     match result {
         Ok(status) if status.success() => match src.reload() {
             Ok(()) => "reloaded".into(),

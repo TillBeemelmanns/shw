@@ -202,6 +202,21 @@ pub fn edit_file(path: &std::path::Path) -> Result<std::process::ExitStatus> {
 pub const MOUSE_TO_TERMINAL: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1007h";
 /// Report mouse events (clicks, drags, wheel) to shw again.
 pub const MOUSE_TO_APP: &[u8] = b"\x1b[?1007l\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+/// Inside tmux, documents take the wheel themselves: tmux ignores
+/// alternate-scroll mode (1007) and, with `mouse on`, drops wheel events
+/// for alternate-screen panes that don't report the mouse. Only presses and
+/// the wheel are reported, no drags; Shift+drag still selects text in the
+/// outer terminal.
+pub const MOUSE_WHEEL_ONLY: &[u8] = b"\x1b[?1007l\x1b[?1002l\x1b[?1000h\x1b[?1006h";
+
+/// Mouse mode for documents (markdown, code, text).
+pub fn doc_mouse(ctx: &Ctx) -> &'static [u8] {
+    if ctx.env.tmux {
+        MOUSE_WHEEL_ONLY
+    } else {
+        MOUSE_TO_TERMINAL
+    }
+}
 
 pub fn is_quit(ev: &Event) -> bool {
     match ev {
