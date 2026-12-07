@@ -270,59 +270,83 @@ fn tokenize(s: &str) -> Vec<(&str, u8)> {
 }
 
 /// Greedy word wrap over styled spans. `\n` in span text forces a break.
+/// A word may run across spans (`**x**y`, `a<sup>2</sup>`): it is never
+/// broken where only the style changes.
 pub fn wrap(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
+    enum Tok<'a> {
+        Word(Vec<(&'a str, &'a Style)>),
+        Space(&'a Style),
+        Newline,
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    for s in spans {
+        for (t, kind) in tokenize(&s.text) {
+            match kind {
+                2 => toks.push(Tok::Newline),
+                1 => toks.push(Tok::Space(&s.style)),
+                _ => match toks.last_mut() {
+                    Some(Tok::Word(parts)) => parts.push((t, &s.style)),
+                    _ => toks.push(Tok::Word(vec![(t, &s.style)])),
+                },
+            }
+        }
+    }
+
     let width = width.max(1);
     let mut lines: Vec<Vec<Span>> = Vec::new();
     let mut line: Vec<Span> = Vec::new();
     let mut w = 0usize;
-    let mut pending: Option<(String, Style)> = None;
-
-    for s in spans {
-        for (tok, kind) in tokenize(&s.text) {
-            match kind {
-                2 => {
-                    lines.push(std::mem::take(&mut line));
-                    w = 0;
-                    pending = None;
+    let mut pending: Option<&Style> = None;
+    for tok in toks {
+        match tok {
+            Tok::Newline => {
+                lines.push(std::mem::take(&mut line));
+                w = 0;
+                pending = None;
+            }
+            Tok::Space(st) => {
+                if w > 0 {
+                    pending = Some(st);
                 }
-                1 => {
-                    if w > 0 {
-                        pending = Some((" ".to_string(), s.style.clone()));
+            }
+            Tok::Word(parts) => {
+                let tw: usize = parts.iter().map(|(t, _)| t.width()).sum();
+                let sw = usize::from(pending.is_some());
+                if w + sw + tw <= width {
+                    if let Some(st) = pending.take() {
+                        push_merge(&mut line, " ", st);
+                        w += 1;
                     }
-                }
-                _ => {
-                    let tw = tok.width();
-                    let sw = if pending.is_some() { 1 } else { 0 };
-                    if w + sw + tw <= width {
-                        if let Some((p, st)) = pending.take() {
-                            push_merge(&mut line, &p, &st);
+                    for (t, st) in parts {
+                        push_merge(&mut line, t, st);
+                    }
+                    w += tw;
+                } else if tw <= width {
+                    if !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    pending = None;
+                    for (t, st) in parts {
+                        push_merge(&mut line, t, st);
+                    }
+                    w = tw;
+                } else {
+                    // Hard-split an overlong word.
+                    if let Some(st) = pending.take() {
+                        if w + 1 < width {
+                            push_merge(&mut line, " ", st);
                             w += 1;
                         }
-                        push_merge(&mut line, tok, &s.style);
-                        w += tw;
-                    } else if tw <= width {
-                        if !line.is_empty() {
-                            lines.push(std::mem::take(&mut line));
-                        }
-                        pending = None;
-                        push_merge(&mut line, tok, &s.style);
-                        w = tw;
-                    } else {
-                        // Hard-split an overlong word.
-                        if let Some((p, st)) = pending.take() {
-                            if w + 1 < width {
-                                push_merge(&mut line, &p, &st);
-                                w += 1;
-                            }
-                        }
-                        for ch in tok.chars() {
+                    }
+                    for (t, st) in parts {
+                        for ch in t.chars() {
                             let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                             if w + cw > width && w > 0 {
                                 lines.push(std::mem::take(&mut line));
                                 w = 0;
                             }
                             let mut b = [0u8; 4];
-                            push_merge(&mut line, ch.encode_utf8(&mut b), &s.style);
+                            push_merge(&mut line, ch.encode_utf8(&mut b), st);
                             w += cw;
                         }
                     }
@@ -378,6 +402,17 @@ mod tests {
         assert_eq!(text(&wrap(&spans, 5)), vec!["abcde", "fghij", "kl"]);
         let spans = vec![Span::plain("a\nb")];
         assert_eq!(text(&wrap(&spans, 5)), vec!["a", "b"]);
+        // a word made of several spans moves to the next line whole
+        let bold = Style {
+            bold: true,
+            ..Default::default()
+        };
+        let spans = vec![
+            Span::plain("one Leibe"),
+            Span::new("²", bold),
+            Span::plain(", two"),
+        ];
+        assert_eq!(text(&wrap(&spans, 8)), vec!["one", "Leibe²,", "two"]);
     }
 
     #[test]

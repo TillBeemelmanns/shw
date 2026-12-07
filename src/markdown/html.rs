@@ -40,8 +40,23 @@ pub fn tokenize(s: &str) -> Vec<Token> {
             }
             if let Some((tok, len)) = parse_tag(&s[i..]) {
                 push_text(&mut out, &s[text_start..i]);
-                out.push(tok);
                 i += len;
+                // raw text elements: their content is never shown
+                if let Token::Open {
+                    name,
+                    self_closing: false,
+                    ..
+                } = &tok
+                {
+                    if name == "script" || name == "style" {
+                        let close = format!("</{name}");
+                        i += s[i..]
+                            .to_ascii_lowercase()
+                            .find(&close)
+                            .unwrap_or(b.len() - i);
+                    }
+                }
+                out.push(tok);
                 text_start = i;
                 continue;
             }
@@ -54,7 +69,7 @@ pub fn tokenize(s: &str) -> Vec<Token> {
 
 fn push_text(out: &mut Vec<Token>, t: &str) {
     if !t.is_empty() {
-        out.push(Token::Text(decode_entities(t)));
+        out.push(Token::Text(htmlize::unescape(t).into_owned()));
     }
 }
 
@@ -146,54 +161,9 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
             }
         }
         if !key.is_empty() {
-            out.push((key, decode_entities(&val)));
+            out.push((key, htmlize::unescape_attribute(val).into_owned()));
         }
     }
-    out
-}
-
-pub fn decode_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        if let Some(end) = after.find(';').filter(|&e| e <= 10) {
-            let ent = &after[..end];
-            let rep = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some('\u{a0}'),
-                "copy" => Some('©'),
-                "reg" => Some('®'),
-                "trade" => Some('™'),
-                "mdash" => Some('—'),
-                "ndash" => Some('–'),
-                "hellip" => Some('…'),
-                "middot" => Some('·'),
-                _ => ent
-                    .strip_prefix("#x")
-                    .or_else(|| ent.strip_prefix("#X"))
-                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
-                    .and_then(char::from_u32),
-            };
-            if let Some(c) = rep {
-                out.push(c);
-                rest = &after[end + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
     out
 }
 
@@ -224,5 +194,18 @@ mod tests {
         assert_eq!(t[3], Token::Text("a & b".into()));
         assert!(matches!(&t[4], Token::Open { name, .. } if name == "br"));
         assert_eq!(tokenize("a < b").len(), 1);
+    }
+
+    #[test]
+    fn decodes_all_entities() {
+        let t = tokenize("&rarr; 2&times;3 &uuml; &euro; &#x2713; &#169; &unknown; AT&T");
+        assert_eq!(t, [Token::Text("→ 2×3 ü € ✓ © &unknown; AT&T".into())]);
+        // in attributes, `&name` without `;` before `=` stays (URL queries)
+        let t = tokenize(r#"<a href="?a=1&copy=2&amp;b=&lt;" title="&quot;x&quot;">"#);
+        let Token::Open { attrs, .. } = &t[0] else {
+            panic!()
+        };
+        assert_eq!(Token::attr(attrs, "href"), Some("?a=1&copy=2&b=<"));
+        assert_eq!(Token::attr(attrs, "title"), Some("\"x\""));
     }
 }

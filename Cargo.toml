@@ -24,6 +24,7 @@ crossterm = "0.29"
 emojis = "0.9"
 fast_image_resize = "6"
 flate2 = "1"
+htmlize = { version = "1.1.0", features = ["unescape"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "pnm", "qoi", "tga", "dds", "hdr", "rayon"] }
 libc = "0.2"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false, optional = true }
