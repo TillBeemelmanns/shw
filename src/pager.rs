@@ -41,7 +41,10 @@ pub trait Source {
 const HELP: &[(&str, &str)] = &[
     ("j / k / ↓ / ↑", "scroll line"),
     ("wheel", "scroll"),
-    ("mouse drag", "select text (Shift+drag in tmux; copy with ⌘C / Ctrl+Shift+C)"),
+    (
+        "mouse drag",
+        "select text (Shift+drag in tmux; copy with ⌘C / Ctrl+Shift+C)",
+    ),
     ("space / b", "page down / up"),
     ("d / u", "half page down / up"),
     ("g / G", "top / bottom"),
