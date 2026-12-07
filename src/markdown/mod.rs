@@ -158,9 +158,17 @@ fn parse(src: &str) -> (Vec<(Event<'_>, usize)>, HashMap<String, usize>) {
             _ => {}
         }
         let end = matches!(ev, Event::End(TagEnd::FootnoteDefinition));
-        match notes.last_mut() {
-            Some(note) if in_note => note.1.push((ev, range.start)),
-            _ => body.push((ev, range.start)),
+        let out = match notes.last_mut() {
+            Some(note) if in_note => &mut note.1,
+            _ => &mut body,
+        };
+        // An HTML block arrives one line per event: join them, so that
+        // comments, `<pre>` and tags spanning lines are seen whole.
+        match (out.last_mut(), &ev) {
+            (Some((Event::Html(prev), _)), Event::Html(h)) => {
+                *prev = format!("{prev}{h}").into();
+            }
+            _ => out.push((ev, range.start)),
         }
         in_note &= !end;
     }
@@ -435,6 +443,25 @@ struct Renderer<'a> {
     checkboxes: Vec<(usize, u32, bool)>,
     /// Open HTML `<dd>` elements (each one is an indented block).
     html_dd: usize,
+    /// Open HTML `<ul>`/`<ol>` elements.
+    html_lists: usize,
+    /// Inside an HTML `<pre>`: text goes verbatim into `code`.
+    html_pre: bool,
+    /// The HTML `<table>` being collected (into `table`).
+    html_table: Option<HtmlTable>,
+    /// Open `<sup>` (true) / `<sub>` (false) with where their text starts
+    /// in `inline`.
+    scripts: Vec<(bool, usize)>,
+}
+
+struct HtmlTable {
+    /// In a cell: the `html_styles` depth at its start.
+    cell: Option<usize>,
+    row_open: bool,
+    /// Every cell of the current row so far is a `<th>`.
+    row_th: bool,
+    /// Tables nested inside this one, flattened into its cells.
+    nested: usize,
 }
 
 impl<'a> Renderer<'a> {
@@ -465,6 +492,10 @@ impl<'a> Renderer<'a> {
             no_gap: false,
             checkboxes: Vec::new(),
             html_dd: 0,
+            html_lists: 0,
+            html_pre: false,
+            html_table: None,
+            scripts: Vec::new(),
         }
     }
 
@@ -551,6 +582,9 @@ impl<'a> Renderer<'a> {
     }
 
     fn block_gap(&mut self) {
+        if self.html_table.is_some() {
+            return;
+        }
         if std::mem::take(&mut self.no_gap) {
             return;
         }
@@ -664,6 +698,16 @@ impl<'a> Renderer<'a> {
     }
 
     fn start(&mut self, tag: Tag) {
+        if self.html_table.is_some() {
+            // Markdown blocks inside an HTML table cell: new lines in the cell
+            match tag {
+                Tag::Paragraph => return self.html_cell_break(""),
+                Tag::Item => return self.html_cell_break("• "),
+                Tag::List(_) => return,
+                Tag::Heading { .. } => self.html_cell_break(""),
+                _ => {}
+            }
+        }
         match tag {
             Tag::Paragraph => {
                 self.flush_inline();
@@ -807,6 +851,9 @@ impl<'a> Renderer<'a> {
     }
 
     fn end(&mut self, tag: TagEnd) {
+        if self.html_table.is_some() && matches!(tag, TagEnd::List(_) | TagEnd::Item) {
+            return;
+        }
         match tag {
             TagEnd::Paragraph => self.flush_inline(),
             TagEnd::Heading(_) => self.end_heading(),
@@ -860,28 +907,7 @@ impl<'a> Renderer<'a> {
                     t.rows.push(row);
                 }
             }
-            TagEnd::TableCell => {
-                let mut cell = Cell::default();
-                for item in std::mem::take(&mut self.inline) {
-                    match item {
-                        Inline::Text(s) => cell.text.push(s),
-                        Inline::Img(r) => {
-                            let key = r.key.clone().filter(|_| self.o.graphics);
-                            match key.and_then(|k| Some((self.assets.get(&k)?, k))) {
-                                Some((pic, key)) => {
-                                    cell.images_first |= cell.text.is_empty();
-                                    cell.images.push((key, pic, r));
-                                }
-                                // not loaded (yet): the alt text stands in
-                                None => cell.text.push(self.alt_span(&r)),
-                            }
-                        }
-                    }
-                }
-                if let Some(t) = &mut self.table {
-                    t.cur.push(cell);
-                }
-            }
+            TagEnd::TableCell => self.finish_cell(false),
             TagEnd::Emphasis
             | TagEnd::Strong
             | TagEnd::Strikethrough
@@ -896,6 +922,184 @@ impl<'a> Renderer<'a> {
                     self.inline.push(Inline::Img(img));
                 }
             }
+        }
+    }
+
+    /// End the current table cell: its text and pictures join the row.
+    fn finish_cell(&mut self, trim: bool) {
+        let mut cell = Cell::default();
+        for item in std::mem::take(&mut self.inline) {
+            match item {
+                Inline::Text(s) => cell.text.push(s),
+                Inline::Img(r) => {
+                    let key = r.key.clone().filter(|_| self.o.graphics);
+                    match key.and_then(|k| Some((self.assets.get(&k)?, k))) {
+                        Some((pic, key)) => {
+                            cell.images_first |= cell.text.iter().all(|s| s.text.trim().is_empty());
+                            cell.images.push((key, pic, r));
+                        }
+                        // not loaded (yet): the alt text stands in
+                        None => cell.text.push(self.alt_span(&r)),
+                    }
+                }
+            }
+        }
+        // HTML cells carry the whitespace around their tags
+        if trim {
+            while cell.text.last().is_some_and(|s| s.text.trim().is_empty()) {
+                cell.text.pop();
+            }
+            while cell.text.first().is_some_and(|s| s.text.trim().is_empty()) {
+                cell.text.remove(0);
+            }
+            if let Some(l) = cell.text.last_mut() {
+                l.text = l.text.trim_end().to_string();
+            }
+        }
+        if let Some(t) = &mut self.table {
+            t.cur.push(cell);
+        }
+    }
+
+    // -- HTML tables ---------------------------------------------------------
+
+    fn html_cell_open(&mut self, th: bool) {
+        self.html_cell_close();
+        let Some(t) = &mut self.html_table else {
+            return;
+        };
+        t.row_open = true;
+        t.cell = Some(self.html_styles.len());
+        t.row_th &= th;
+        // whatever came before the first cell is not part of it
+        self.inline.clear();
+        if th {
+            self.html_style("th", |s| s.bold = true);
+        }
+    }
+
+    fn html_cell_close(&mut self) {
+        let Some(depth) = self.html_table.as_mut().and_then(|t| t.cell.take()) else {
+            return;
+        };
+        // close what the cell left open (e.g. a missing </b>)
+        while self.html_styles.len() > depth {
+            let name = self.html_styles.last().cloned().unwrap_or_default();
+            self.close_html_style(&name);
+        }
+        self.finish_cell(true);
+    }
+
+    fn html_row_close(&mut self) {
+        self.html_cell_close();
+        let Some(ht) = &mut self.html_table else {
+            return;
+        };
+        if !std::mem::take(&mut ht.row_open) {
+            return;
+        }
+        let all_th = std::mem::replace(&mut ht.row_th, true);
+        if let Some(t) = &mut self.table {
+            let row = std::mem::take(&mut t.cur);
+            // header rows: rows of <th> at the top
+            if all_th && t.header_rows == t.rows.len() {
+                t.header_rows += 1;
+            }
+            t.rows.push(row);
+        }
+    }
+
+    /// A tag inside an HTML table; true if it is handled here. Cells hold
+    /// inline content only: block tags inside them become line breaks.
+    fn html_table_open(&mut self, name: &str) -> bool {
+        let Some(t) = &mut self.html_table else {
+            return false;
+        };
+        let in_cell = t.cell.is_some();
+        if t.nested > 0 {
+            match name {
+                "table" => t.nested += 1,
+                "tr" => self.html_cell_break(""),
+                "td" | "th" => self.push_text(" "),
+                _ => return false,
+            }
+            return true;
+        }
+        match name {
+            "table" if in_cell => {
+                t.nested += 1;
+                self.html_cell_break("");
+            }
+            "tr" | "thead" | "tbody" | "tfoot" => self.html_row_close(),
+            "td" | "th" => self.html_cell_open(name == "th"),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_cell => {
+                self.html_cell_break("");
+                self.html_style(name, |s| s.bold = true);
+            }
+            "p" | "div" | "center" | "section" | "ul" | "ol" | "dl" | "dt" | "dd" | "pre"
+            | "blockquote" | "details" | "summary" | "hr"
+                if in_cell =>
+            {
+                self.html_cell_break("")
+            }
+            "li" if in_cell => self.html_cell_break("• "),
+            // inline content of a cell
+            _ if in_cell => return false,
+            // anything between cells (<thead>, <caption>, whitespace) is dropped
+            _ => {}
+        }
+        true
+    }
+
+    fn html_table_close(&mut self, name: &str) -> bool {
+        let Some(t) = &mut self.html_table else {
+            return false;
+        };
+        let in_cell = t.cell.is_some();
+        if t.nested > 0 {
+            match name {
+                "table" => t.nested -= 1,
+                "tr" | "td" | "th" => {}
+                _ => return false,
+            }
+            return true;
+        }
+        match name {
+            "table" => self.html_table_end(),
+            "tr" | "thead" | "tbody" | "tfoot" => self.html_row_close(),
+            "td" | "th" => self.html_cell_close(),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_cell => self.close_html_style(name),
+            "p" | "div" | "center" | "section" | "ul" | "ol" | "dl" | "dt" | "dd" | "pre"
+            | "blockquote" | "details" | "summary" | "li"
+                if in_cell => {}
+            _ if in_cell => return false,
+            _ => {}
+        }
+        true
+    }
+
+    /// Start a new line in the cell (if it has text) and add `lead`.
+    fn html_cell_break(&mut self, lead: &str) {
+        // after text, and not right after a line break
+        let last = self.inline.iter().rev().find_map(|i| match i {
+            Inline::Text(s) if s.text.trim_matches(' ').is_empty() => None,
+            Inline::Text(s) => Some(!s.text.ends_with('\n')),
+            Inline::Img(_) => Some(true),
+        });
+        if last == Some(true) {
+            self.push_text("\n");
+        }
+        if !lead.is_empty() {
+            self.push_text(lead);
+        }
+    }
+
+    fn html_table_end(&mut self) {
+        self.html_row_close();
+        self.html_table = None;
+        self.inline.clear();
+        if let Some(t) = self.table.take() {
+            self.render_table(t);
         }
     }
 
@@ -916,6 +1120,11 @@ impl<'a> Renderer<'a> {
         let Some(level) = self.heading.take() else {
             return;
         };
+        if self.html_table.is_some() {
+            // a heading in an HTML table cell: bold text in the cell
+            self.pop_style();
+            return;
+        }
         let items = std::mem::take(&mut self.inline);
         self.pop_style();
         let mut spans = Vec::new();
@@ -1028,7 +1237,7 @@ impl<'a> Renderer<'a> {
     // -- inline flow --------------------------------------------------------
 
     fn flush_inline(&mut self) {
-        if self.heading.is_some() {
+        if self.heading.is_some() || self.html_table.is_some() {
             return;
         }
         let items = std::mem::take(&mut self.inline);
@@ -1313,7 +1522,7 @@ impl<'a> Renderer<'a> {
             .map(|c| {
                 let cells = t.rows.iter().filter_map(|r| r.get(c));
                 cells
-                    .map(|cell| spans_width(&cell.text).max(self.cell_images(cell, avail).1))
+                    .map(|cell| lines_width(&cell.text).max(self.cell_images(cell, avail).1))
                     .max()
                     .unwrap_or(0)
                     .max(1)
@@ -1469,6 +1678,7 @@ impl<'a> Renderer<'a> {
     fn html(&mut self, h: &str) {
         for tok in html::tokenize(h) {
             match tok {
+                Token::Text(t) if self.html_pre => self.push_text(&t),
                 Token::Text(t) => {
                     let collapsed = collapse_ws(&t);
                     if !collapsed.is_empty() {
@@ -1486,6 +1696,27 @@ impl<'a> Renderer<'a> {
     }
 
     fn html_open(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
+        if self.html_table.is_some() {
+            if self.html_table_open(name) {
+                return;
+            }
+        } else if name == "table" && !self_closing && self.table.is_none() {
+            self.flush_inline();
+            self.block_gap();
+            self.table = Some(Table {
+                aligns: Vec::new(),
+                rows: Vec::new(),
+                cur: Vec::new(),
+                header_rows: 0,
+            });
+            self.html_table = Some(HtmlTable {
+                cell: None,
+                row_open: false,
+                row_th: true,
+                nested: 0,
+            });
+            return;
+        }
         let align_center = Token::attr(attrs, "align")
             .map(|a| a.eq_ignore_ascii_case("center"))
             .unwrap_or(false);
@@ -1506,6 +1737,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             "br" => self.push_text("\n"),
+            "sup" | "sub" if !self_closing => self.scripts.push((name == "sup", self.inline.len())),
             "hr" => self.event(Event::Rule),
             "p" | "div" | "center" | "section" | "picture" | "figure" => {
                 if name == "picture" || name == "figure" {
@@ -1539,7 +1771,7 @@ impl<'a> Renderer<'a> {
             "i" | "em" => self.html_style(name, |s| s.italic = true),
             "s" | "del" | "strike" => self.html_style(name, |s| s.strike = true),
             "u" | "ins" => self.html_style(name, |s| s.underline = true),
-            "code" | "kbd" | "samp" => {
+            "code" | "kbd" | "samp" if !self.html_pre => {
                 let bg = self.t.inline_code_bg;
                 self.html_style(name, |s| s.bg = Some(bg));
             }
@@ -1548,7 +1780,45 @@ impl<'a> Renderer<'a> {
                 self.push_text("▸ ");
                 self.html_style(name, |s| s.bold = true);
             }
-            "details" | "ul" | "ol" | "table" | "tr" => self.flush_inline(),
+            "pre" if !self_closing && self.code.is_none() => {
+                self.flush_inline();
+                self.block_gap();
+                self.code = Some((String::new(), String::new()));
+                self.html_pre = true;
+            }
+            "code" if self.html_pre => {
+                // <pre><code class="language-rust">
+                let lang = Token::attr(attrs, "class")
+                    .and_then(|c| {
+                        c.split_whitespace()
+                            .find_map(|c| c.strip_prefix("language-"))
+                    })
+                    .unwrap_or("");
+                if let Some((l, _)) = &mut self.code {
+                    if l.is_empty() {
+                        *l = lang.to_string();
+                    }
+                }
+            }
+            "ul" | "ol" if !self_closing => {
+                let start = (name == "ol").then(|| {
+                    Token::attr(attrs, "start")
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(1)
+                });
+                self.html_lists += 1;
+                self.start(Tag::List(start));
+            }
+            "li" if self.html_lists > 0 => {
+                // `</li>` is optional: a new item ends the previous one
+                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
+                    self.end(TagEnd::Item);
+                }
+                if matches!(self.blocks.last(), Some(Block::List { .. })) {
+                    self.start(Tag::Item);
+                }
+            }
+            "details" | "table" | "tr" => self.flush_inline(),
             "dl" => {
                 self.flush_inline();
                 self.block_gap();
@@ -1574,12 +1844,43 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// `</sup>` / `</sub>`: the text since the opening tag in Unicode
+    /// super-/subscript letters, or muted where those do not exist for it.
+    fn end_script(&mut self, sup: bool) {
+        let Some(i) = self.scripts.iter().rposition(|(s, _)| *s == sup) else {
+            return;
+        };
+        let start = self.scripts[i].1.min(self.inline.len());
+        self.scripts.truncate(i);
+        let items = &mut self.inline[start..];
+        let mapped: Option<Vec<String>> = items
+            .iter()
+            .filter_map(|it| match it {
+                Inline::Text(s) => Some(script_text(&s.text, sup)),
+                Inline::Img(_) => None,
+            })
+            .collect();
+        let muted = self.t.muted;
+        let mut mapped = mapped.map(Vec::into_iter);
+        for it in items.iter_mut() {
+            let Inline::Text(s) = it else { continue };
+            match &mut mapped {
+                Some(m) => s.text = m.next().unwrap_or_default(),
+                None if s.style.link.is_none() => s.style.fg = Some(muted),
+                None => {}
+            }
+        }
+    }
+
     fn html_style(&mut self, name: &str, f: impl FnOnce(&mut Style)) {
         self.push_style(f);
         self.html_styles.push(name.to_string());
     }
 
     fn html_close(&mut self, name: &str) {
+        if self.html_table.is_some() && self.html_table_close(name) {
+            return;
+        }
         match name {
             "p" | "div" | "center" | "section" => {
                 self.flush_inline();
@@ -1588,6 +1889,30 @@ impl<'a> Renderer<'a> {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.end_heading();
                 self.center.pop();
+            }
+            "pre" if self.html_pre => {
+                self.html_pre = false;
+                if let Some((lang, text)) = self.code.take() {
+                    // a newline right after <pre> is not content
+                    let text = text.strip_prefix('\n').unwrap_or(&text);
+                    self.code_block(&lang, text);
+                }
+            }
+            "code" if self.html_pre => {}
+            "sup" | "sub" => self.end_script(name == "sup"),
+            "li" if self.html_lists > 0 => {
+                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
+                    self.end(TagEnd::Item);
+                }
+            }
+            "ul" | "ol" if self.html_lists > 0 => {
+                if matches!(self.blocks.last(), Some(Block::Item { .. })) {
+                    self.end(TagEnd::Item);
+                }
+                if matches!(self.blocks.last(), Some(Block::List { .. })) {
+                    self.end(TagEnd::List(name == "ol"));
+                }
+                self.html_lists -= 1;
             }
             "summary" | "dt" | "li" | "tr" | "details" | "ul" | "ol" | "table" | "dl" => {
                 if name == "summary" || name == "dt" {
@@ -1617,6 +1942,9 @@ impl<'a> Renderer<'a> {
     }
 
     fn finish(mut self) -> Doc {
+        if self.html_table.is_some() {
+            self.html_table_end();
+        }
         self.flush_inline();
         let (cw, ch) = self.o.cell;
         let (w, h) = ((cw * 2.0).round() as u32, ch.round() as u32);
@@ -1636,6 +1964,19 @@ impl<'a> Renderer<'a> {
         }
         self.doc
     }
+}
+
+/// Width of the widest line of the spans (cells may hold line breaks;
+/// those lines are trimmed, as wrapping does).
+fn lines_width(spans: &[Span]) -> usize {
+    if !spans.iter().any(|s| s.text.contains('\n')) {
+        return spans_width(spans);
+    }
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    text.split('\n')
+        .map(|l| l.trim().width())
+        .max()
+        .unwrap_or(0)
 }
 
 fn heading_num(l: HeadingLevel) -> u8 {
@@ -1716,10 +2057,34 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn superscript(n: usize) -> String {
-    const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
-    n.to_string()
-        .bytes()
-        .map(|d| SUP[(d - b'0') as usize])
+    script_text(&n.to_string(), true).unwrap_or_default()
+}
+
+/// `s` in Unicode superscript (`sup`) or subscript letters, if all of it
+/// has them; spaces, commas and marks such as `*` `†` stay as they are.
+fn script_text(s: &str, sup: bool) -> Option<String> {
+    s.chars()
+        .map(|c| {
+            if matches!(c, ' ' | ',' | '\u{a0}')
+                || (sup && matches!(c, '*' | '†' | '‡' | '§' | '′' | '″'))
+            {
+                return Some(c);
+            }
+            let (from, to) = if sup {
+                (
+                    "0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW",
+                    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ",
+                )
+            } else {
+                (
+                    "0123456789+-−=()aehijklmnoprstuvx",
+                    "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
+                )
+            };
+            from.chars()
+                .position(|f| f == c)
+                .and_then(|i| to.chars().nth(i))
+        })
         .collect()
 }
 
@@ -1918,6 +2283,127 @@ mod tests {
         assert_eq!(rows[0], "Term");
         assert_eq!(rows[1], "    Meaning of it.");
         assert_eq!(rows.last().unwrap(), "After");
+    }
+
+    #[test]
+    fn html_lists() {
+        let rows = render(
+            "<ol start=\"5\">\n<li>five\n<li>six</li>\n</ol>\n\n<ul><li>a<ul><li>in</li></ul></li><li>b</li></ul>\n\nAfter\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            ["5. five", "6. six", "", "• a", "  ◦ in", "• b", "", "After"]
+        );
+        // stray closing tags change nothing
+        assert_eq!(render("</ul></li> text\n", 40), ["text"]);
+    }
+
+    #[test]
+    fn html_sup_sub() {
+        let rows = render(
+            "E = mc<sup>2</sup>, H<sub>2</sub>O, x<sup>n+1</sup>, 1<sup>st</sup>, b<sup>1,2</sup> c<sup>†</sup>\n",
+            80,
+        );
+        assert_eq!(rows, ["E = mc², H₂O, xⁿ⁺¹, 1ˢᵗ, b¹,² c†"]);
+        // no superscript letters for it: plain text, but muted
+        let theme = Theme::new(true);
+        let o = LayoutOpts {
+            width: 40,
+            fg: Rgb(255, 255, 255),
+            cell: (10.0, 20.0),
+            theme: &theme,
+            text_sizing: false,
+            graphics: false,
+            offline: true,
+            wait: true,
+            max_img_h: 400.0,
+        };
+        let (mut assets, base) = (Assets::default(), Base::Dir(".".into()));
+        let mut r = Renderer::new(&o, &mut assets, &base, HashMap::new());
+        r.html("Ref<sup>[1]</sup>");
+        let texts: Vec<_> = r
+            .inline
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Text(s) => Some((s.text.as_str(), s.style.fg)),
+                Inline::Img(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, [("Ref", None), ("[1]", Some(theme.muted))]);
+        // the superscript stays with its word when wrapping
+        let rows = render(
+            "Till Beemelmanns<sup>1</sup>, Alexey Nekrasov<sup>2</sup>, Stefan Vilceanu<sup>1</sup>\n",
+            36,
+        );
+        assert_eq!(
+            rows,
+            ["Till Beemelmanns¹, Alexey Nekrasov²,", "Stefan Vilceanu¹"]
+        );
+    }
+
+    #[test]
+    fn html_tables() {
+        // <th> rows become the header; </td>, </tr> and </th> are optional
+        let rows = render(
+            "<table>\n<thead><tr><th>Name<th>Value</thead>\n<tr><td>alpha<td><b>1</td>\n<tr><td>beta<td>22\n</table>\n\nAfter\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            [
+                "╭───────┬───────╮",
+                "│ Name  │ Value │",
+                "├───────┼───────┤",
+                "│ alpha │ 1     │",
+                "│ beta  │ 22    │",
+                "╰───────┴───────╯",
+                "",
+                "After",
+            ]
+        );
+        // Markdown and block tags inside cells become lines of the cell
+        let rows = render(
+            "<table><tr><td>\n\n## Head\n\ntext\n\n- l1\n\n</td><td><p>a</p><p>b</p></td></tr></table>\n\n- after\n",
+            40,
+        );
+        assert_eq!(
+            rows,
+            [
+                "╭──────┬───╮",
+                "│ Head │ a │",
+                "│ text │ b │",
+                "│ • l1 │   │",
+                "╰──────┴───╯",
+                "",
+                "• after",
+            ]
+        );
+        // nested tables are flattened into the cell; an unclosed table ends with the document
+        let rows = render(
+            "<table><tr><td>out<table><tr><td>i1</td><td>i2</td></tr></table></td><td>r",
+            40,
+        );
+        assert_eq!(rows[1], "│ out   │ r │");
+        assert_eq!(rows[2], "│ i1 i2 │   │");
+    }
+
+    #[test]
+    fn html_block_spanning_lines() {
+        let rows = render(
+            "x\n\n<!--\nhidden\n-->\n\n<style>\np{}\n</style>\n\ny\n",
+            40,
+        );
+        assert_eq!(rows, ["x", "", "y"]);
+        let rows = render("<pre>\na &amp; <b>b</b>\n    c\n</pre>\n", 40);
+        assert!(rows.iter().any(|r| r.starts_with(" a & b ")));
+        assert!(rows.iter().any(|r| r.starts_with("     c ")));
+        let rows = render(
+            "<pre><code class=\"language-rust\">fn f() {}\n</code></pre>\n",
+            40,
+        );
+        assert!(rows[0].trim() == "rust");
+        assert!(rows[1].starts_with(" fn f() {}"));
     }
 
     #[test]

@@ -40,8 +40,23 @@ pub fn tokenize(s: &str) -> Vec<Token> {
             }
             if let Some((tok, len)) = parse_tag(&s[i..]) {
                 push_text(&mut out, &s[text_start..i]);
-                out.push(tok);
                 i += len;
+                // raw text elements: their content is never shown
+                if let Token::Open {
+                    name,
+                    self_closing: false,
+                    ..
+                } = &tok
+                {
+                    if name == "script" || name == "style" {
+                        let close = format!("</{name}");
+                        i += s[i..]
+                            .to_ascii_lowercase()
+                            .find(&close)
+                            .unwrap_or(b.len() - i);
+                    }
+                }
+                out.push(tok);
                 text_start = i;
                 continue;
             }
