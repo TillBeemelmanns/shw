@@ -216,11 +216,17 @@ pub fn probe(env: &Env, timeout: Duration) -> Caps {
         return caps;
     };
 
-    let wrap = |s: String| if env.tmux { kitty::tmux_wrap(&s) } else { s };
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
 
     let mut q = String::new();
-    q += &wrap("\x1b_Gi=4000001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\".to_string());
+    // Not inside tmux: tmux answers the DA1 sentinel itself at once, so the
+    // outer terminal's graphics reply (passed through) arrives after the
+    // probe has stopped reading and lands in the app's input, where
+    // `ESC _ G i=…;OK ESC \` reads as keys (`G` jumps to the end of a
+    // document). Graphics support is assumed under tmux anyway.
+    if !env.tmux {
+        q += "\x1b_Gi=4000001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+    }
 
     // Temp-file and shared-memory transfer only make sense when the terminal
     // shares our filesystem (not over ssh, not through tmux).
