@@ -109,6 +109,12 @@ fn place_image(
     let col = im.col as usize + m + 1;
     let vis_rows = (im.rows - row).min(room as u32);
     if ctx.kitty.placeholders {
+        // Transparent pixels show the cells' background: paint the page
+        // colour of a theme that differs from the terminal's, or they show
+        // the terminal's own background (e.g. black under a bright page).
+        if let Some((_, bg)) = ctx.theme.page {
+            out.extend_from_slice(format!("\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2).as_bytes());
+        }
         for k in 0..vis_rows {
             let cells = placeholder_row(im.id, row + k, im.cols);
             out.extend_from_slice(format!("\x1b[{};{col}H{cells}", r + k as usize + 1).as_bytes());
