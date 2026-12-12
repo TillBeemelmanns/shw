@@ -32,6 +32,9 @@ pub enum Base {
     Url(String),
 }
 
+/// Images higher than this many screens are shrunk, which bounds their memory.
+const MAX_SCREENS: f64 = 10.0;
+
 pub struct LayoutOpts<'a> {
     pub width: usize,
     pub cell: (f64, f64),
@@ -41,7 +44,8 @@ pub struct LayoutOpts<'a> {
     pub offline: bool,
     /// Wait for downloads instead of showing the document without them first.
     pub wait: bool,
-    /// Maximum image height in pixels.
+    /// Height of one screen in pixels. Diagrams, animations and pictures in
+    /// table cells are shrunk to fit it; other images are cut into strips of it.
     pub max_img_h: f64,
     /// Text colour used for typeset (image) headings.
     pub fg: Rgb,
@@ -1477,7 +1481,7 @@ impl<'a> Renderer<'a> {
         )
     }
 
-    fn img_size(&self, pic: &Picture, r: &ImgRef, avail_px: f64) -> (u32, u32) {
+    fn img_size(&self, pic: &Picture, r: &ImgRef, avail_px: f64, max_h: f64) -> (u32, u32) {
         let dpr = self.dpr();
         let (nw, nh) = (pic.width.max(1) as f64, pic.height.max(1) as f64);
         let (mut w, mut h) = match (r.width, r.height) {
@@ -1493,9 +1497,15 @@ impl<'a> Renderer<'a> {
             h *= avail_px / w;
             w = avail_px;
         }
+        if h > max_h {
+            w *= max_h / h;
+            h = max_h;
+        }
         if h > self.o.max_img_h {
-            w *= self.o.max_img_h / h;
-            h = self.o.max_img_h;
+            // Cut into strips later: whole rows, or terminals would centre the
+            // last strip in its cells and leave a seam.
+            let ch = self.o.cell.1;
+            h = (h / ch).round() * ch;
         }
         (w.round().max(1.0) as u32, h.round().max(1.0) as u32)
     }
@@ -1520,7 +1530,10 @@ impl<'a> Renderer<'a> {
                 fallback.push(self.alt_span(&r));
                 continue;
             };
-            let (w, h) = self.img_size(&pic, &r, avail_px);
+            // Like on GitHub, tall images keep their width and are scrolled.
+            // Animations are sent frame by frame, so those stay on one screen.
+            let screens = if pic.is_animated() { 1.0 } else { MAX_SCREENS };
+            let (w, h) = self.img_size(&pic, &r, avail_px, self.o.max_img_h * screens);
             let raster = self.scaled(key, &pic, w, h);
             if !group.is_empty() && (group_w + gap + raster.w) as f64 > avail_px {
                 self.place_group(std::mem::take(&mut group), anim.take(), gap, ch_px, cw_px);
@@ -1564,6 +1577,19 @@ impl<'a> Renderer<'a> {
         };
         let cols = (raster.w as f64 / cw_px).ceil().max(1.0) as u32;
         let rows = (raster.h as f64 / ch_px).ceil().max(1.0) as u32;
+        // Taller than the screen: one image per screenful. Only the strips in
+        // view are sent, and each stays within the terminal's limits (kitty:
+        // 10000 px, 297 placeholder rows).
+        let strip = (self.o.max_img_h / ch_px).floor().clamp(1.0, 250.0) as u32;
+        if rows > strip && anim.is_none() {
+            let y = |row: u32| (row as f64 * ch_px).round() as u32;
+            for top in (0..rows).step_by(strip as usize) {
+                let n = strip.min(rows - top);
+                let part = raster.strip(y(top), y(top + n));
+                self.place(Arc::new(part), cols, n, String::new());
+            }
+            return;
+        }
         self.place(raster, cols, rows, String::new());
         if let Some(pic) = anim.filter(|_| group.len() == 1) {
             self.doc.animate(pic);
@@ -1584,7 +1610,7 @@ impl<'a> Renderer<'a> {
                     height: None,
                     link: None,
                 };
-                let (w, h) = self.img_size(&pic, &r, avail);
+                let (w, h) = self.img_size(&pic, &r, avail, self.o.max_img_h);
                 let raster = self.scaled(&key, &pic, w, h);
                 self.center.push(true);
                 self.place_group(vec![raster], None, 0, self.o.cell.1, self.o.cell.0);
@@ -1818,7 +1844,7 @@ impl<'a> Renderer<'a> {
         let sizes: Vec<(u32, u32)> = cell
             .images
             .iter()
-            .map(|(_, pic, r)| self.img_size(pic, r, avail))
+            .map(|(_, pic, r)| self.img_size(pic, r, avail, self.o.max_img_h))
             .collect();
         let total: f64 = sizes.iter().map(|s| s.0 as f64).sum();
         let shrink = ((avail - gaps).max(1.0) / total).min(1.0);
@@ -2830,6 +2856,43 @@ mod tests {
     fn diagrams_without_graphics_stay_code() {
         let rows = render("```stl\nsolid x\nendsolid\n```\n", 40);
         assert!(rows.iter().any(|r| r.contains("solid x")));
+    }
+
+    #[test]
+    fn tall_images_keep_their_width() {
+        let dir = std::env::temp_dir().join(format!("shw-tall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="505"><rect width="300" height="505" fill="red"/></svg>"#;
+        std::fs::write(dir.join("p.svg"), svg).unwrap();
+        let theme = Theme::new(true);
+        let o = LayoutOpts {
+            width: 60,
+            fg: Rgb(255, 255, 255),
+            cell: (10.0, 20.0),
+            theme: &theme,
+            text_sizing: false,
+            graphics: true,
+            offline: true,
+            wait: true,
+            max_img_h: 400.0,
+        };
+        let md = "<img src=\"p.svg\" width=\"100%\">\n";
+        let doc = Markdown::new(md.into(), Base::Dir(dir.clone())).layout(&o);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 600x1010 px, rounded to 51 rows (halves away from zero), in strips of 20
+        let strips: Vec<_> = doc
+            .images
+            .iter()
+            .map(|im| (im.start, im.cols, im.rows, im.raster.w, im.raster.h))
+            .collect();
+        assert_eq!(
+            strips,
+            [
+                (0, 60, 20, 600, 400),
+                (20, 60, 20, 600, 400),
+                (40, 60, 11, 600, 220)
+            ]
+        );
     }
 
     #[test]

@@ -39,7 +39,7 @@ shw ~/Pictures         # browse a folder (n / p)
     and `> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]` alerts
   - `:emoji:` shortcodes and clickable links (OSC 8), including bare URLs
   - **inline images** (local files, remote URLs, SVG badges from shields.io; animated GIF, WebP and APNG play), HTML `<img width=…>` and
-    `<p align="center">`
+    `<p align="center">`; images taller than the screen keep their width and scroll with the text
   - **diagrams** in fenced code blocks, as on GitHub, drawn in a few milliseconds without external tools:
     `mermaid` (flowcharts, sequence, class, state, ER, gantt, pie, …), `geojson` / `topojson` maps on a
     base map of country outlines, and ASCII `stl` 3D models

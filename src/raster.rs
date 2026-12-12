@@ -65,6 +65,19 @@ impl Raster {
         }
     }
 
+    /// The pixel rows `y0..y1`, clamped to the image.
+    pub fn strip(&self, y0: u32, y1: u32) -> Raster {
+        let y1 = y1.min(self.h);
+        let y0 = y0.min(y1);
+        let stride = self.w as usize * self.ch as usize;
+        Raster {
+            w: self.w,
+            h: y1 - y0,
+            ch: self.ch,
+            data: self.data[y0 as usize * stride..y1 as usize * stride].to_vec(),
+        }
+    }
+
     /// Composite an RGBA raster over a solid colour, giving opaque RGB.
     pub fn flatten(&self, bg: [u8; 3]) -> Raster {
         if self.ch != 4 {
@@ -225,6 +238,13 @@ fn fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
+        // macOS' LastResort font claims every character but draws a "?" box
+        let last_resort: Vec<_> = db
+            .faces()
+            .filter(|f| f.post_script_name.contains("LastResort"))
+            .map(|f| f.id)
+            .collect();
+        last_resort.into_iter().for_each(|id| db.remove_face(id));
         crate::app::trace(format!("system fonts loaded ({} faces)", db.len()));
         Arc::new(db)
     })
@@ -316,6 +336,20 @@ pub fn parse_svg(data: &[u8], resources_dir: Option<&Path>) -> Result<resvg::usv
     parse_svg_with(data, resources_dir, fonts)
 }
 
+/// Font fallback that looks for emoji in the emoji fonts first, not in
+/// whichever font happens to come first with a glyph for them.
+fn emoji_fallback() -> resvg::usvg::FallbackSelectionFn<'static> {
+    let default = resvg::usvg::FontResolver::default_fallback_selector();
+    Box::new(move |c, used, db| {
+        let emoji = db
+            .faces()
+            .filter(|_| c >= '\u{1F000}')
+            .find(|f| !used.contains(&f.id) && f.families.iter().any(|n| n.0.contains("Emoji")))
+            .map(|f| f.id);
+        emoji.or_else(|| default(c, used, db))
+    })
+}
+
 fn parse_svg_with(
     data: &[u8],
     resources_dir: Option<&Path>,
@@ -324,6 +358,10 @@ fn parse_svg_with(
     let opt = resvg::usvg::Options {
         resources_dir: resources_dir.map(|p| p.to_path_buf()),
         fontdb,
+        font_resolver: resvg::usvg::FontResolver {
+            select_font: resvg::usvg::FontResolver::default_font_selector(),
+            select_fallback: emoji_fallback(),
+        },
         ..Default::default()
     };
     resvg::usvg::Tree::from_data(data, &opt).map_err(|e| anyhow!("invalid SVG: {e}"))
@@ -725,6 +763,13 @@ mod tests {
         assert_eq!((rot.w, rot.h), (2, 4));
         let s = resize(&r, 8, 4);
         assert_eq!((s.w, s.h, s.data.len()), (8, 4, 96));
+    }
+
+    #[test]
+    fn no_last_resort_font() {
+        assert!(!fontdb()
+            .faces()
+            .any(|f| f.post_script_name.contains("LastResort")));
     }
 
     #[test]
