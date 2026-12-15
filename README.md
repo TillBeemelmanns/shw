@@ -51,9 +51,8 @@ shw ~/Pictures         # browse a folder (n / p)
     when the editor closes and keeps your reading position
 - **Code / text** files with syntax highlighting and line numbers, and a hex view for binaries.
 - **Works everywhere kitty graphics work**: kitty, Ghostty, WezTerm and Konsole, **over ssh**, and inside **tmux**.
-- **Optimized for ssh + tmux**: zooming and panning images on a remote machine inside tmux stays as responsive as
-  locally. Each step moves an image that is already in the terminal (a few bytes), and only the pixels that are
-  actually visible are sent once you stop.
+- **Lower bandwidth over SSH**, with or without tmux. Pan back over a cached area without
+  uploading its pixels again. In Markdown, tall images load in strips as you scroll.
 - **Scriptable**: `-i/--inline` prints straight into the terminal, like `icat`, which suits fzf previews,
   file managers and scripts. It reads from stdin and URLs, and opens GitHub links (`shw https://github.com/user/repo`
   shows the README).
@@ -171,7 +170,7 @@ shw --completions bash > ~/.local/share/bash-completion/completions/shw
 shw --completions fish > ~/.config/fish/completions/shw.fish
 ```
 
-## Terminals, ssh and tmux
+## Terminals, SSH and tmux
 
 | Terminal | Status |
 |---|---|
@@ -181,26 +180,47 @@ shw --completions fish > ~/.config/fish/completions/shw.fish
 | Konsole | ✅ basic |
 | others | ❌ `shw` reports that the protocol is missing |
 
-- **ssh**: works out of the box. Data is sent inline and PNG-compressed. Downscaled still images
-  use a single Lanczos resize from the original. To reduce traffic, shw rounds RGB values by at most
-  2 out of 255 in these previews, including inside tmux. Use `--lossless` or `SHW_LOSSLESS=true`
-  to keep exact resized colours. Alpha and views at 100% or above always retain full precision.
-  While you zoom or pan, the terminal moves and scales the current preview. When you pause,
-  shw sends sharper detail. For still rasters filling the viewport below 400% zoom, shw can
-  reuse sharp regions at the same zoom and upload just the newly exposed strips. Panning back
-  over cached regions needs no pixel upload. This works with and without tmux. At the edges
-  or with fractional cell sizes, shw falls back to rendering the visible crop.
-  In interactive Markdown previews, tall images load in short strips as you scroll. Unchanged
-  images can stay in the terminal when other images finish loading or the layout changes.
-  Video frames are capped at
-  640×360 and 30 fps for smooth playback over a network, and the terminal scales them up.
-- **tmux**: optimized for it, locally and over ssh. Enable passthrough with `set -g allow-passthrough on`; shw then
-  uses Unicode placeholders automatically. Zooming and panning only rewrite placeholder cells (plain text that
-  tmux redraws like anything else), so they stay smooth even for large images; when you zoom in far, shw uploads
-  a crop around the view once instead of re-sending every frame. Optionally add
-  `set -as terminal-features ',xterm*:sync'` to your tmux config so tmux also wraps its own redraws in
-  synchronized updates.
-- Run `shw --doctor` to see what was detected.
+### Viewing files over SSH
+
+Install `shw` on the remote host and run it there. Use `shw --doctor` to check which terminal
+features it detected.
+
+```sh
+ssh my-server
+shw photo.png
+shw --lossless photo.png
+shw README.md
+```
+
+**Image quality.** For downscaled still images, shw resizes the original in one Lanczos pass
+and rounds RGB values by at most 2 out of 255 to improve PNG compression. Use `--lossless`
+or `export SHW_LOSSLESS=true` to keep exact resized colours. Alpha and views at 100% zoom
+or higher retain full precision.
+
+**Zoom and pan.** Press `1` for actual pixels or `2` for 200% zoom. Drag or use `h j k l` to
+pan. The terminal moves the preview immediately, then shw sends sharper detail when you
+pause. For still images filling the window below 400% zoom, shw can reuse sharp regions
+at the same zoom and upload only newly exposed strips. At image edges or with fractional
+cell sizes, shw renders the visible crop again.
+
+**Markdown.** Interactive previews load tall images in short strips. When the layout changes,
+shw reuses images whose pixels and cell dimensions are unchanged. Inside tmux, shw also
+keeps nearby strips available for scrolling back.
+
+**Video.** The terminal scales up frames sent at up to 640×360 and 30 fps. Audio defaults to off.
+
+### Using tmux
+
+Enable passthrough in `~/.tmux.conf` on the machine running tmux.
+
+```tmux
+set -g allow-passthrough on
+# Optional synchronized redraws for xterm-compatible terminals
+set -as terminal-features ',xterm*:sync'
+```
+
+Reload the configuration with `tmux source-file ~/.tmux.conf`. shw automatically uses Unicode
+placeholders inside tmux. The outer terminal needs to support them.
 
 ## Development
 
@@ -216,7 +236,8 @@ fonts, images, layout, first frame) after you quit.
 ### Releasing
 
 1. Bump `version` in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
-2. Commit and tag: `git commit -am "release v0.2.0" && git tag v0.2.0 && git push --follow-tags`.
+2. Commit the version bump, then push the branch and matching tag together. For example,
+   `git tag v0.2.18 && git push --atomic origin main refs/tags/v0.2.18`.
 3. The [release workflow](.github/workflows/release.yml) builds binaries for all targets, creates the GitHub release with
    checksums and completions, and publishes to crates.io. It needs a `CARGO_REGISTRY_TOKEN` repository secret.
 
