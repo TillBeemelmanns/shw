@@ -1,5 +1,5 @@
-//! Interactive image viewer with pixel-exact rendering, zoom (mouse wheel at
-//! the pointer, + / -), panning (drag, hjkl) and animated GIF/WebP/APNG.
+//! Interactive image viewer with pixel-exact rendering, zoom (pinch or Ctrl-scroll at
+//! the pointer, + / -), panning (scroll, drag, hjkl) and animated GIF/WebP/APNG.
 
 mod patches;
 
@@ -18,8 +18,12 @@ use crate::term::WinSize;
 use crate::ui::{help_screen, hint_bar, status_bar};
 
 const HELP: &[(&str, &str)] = &[
-    ("wheel / + / -", "zoom (at pointer)"),
-    ("drag / h j k l", "pan"),
+    ("two fingers", "pan horizontally and vertically"),
+    ("shw-touch", "launch on your Mac to enable pinch over SSH"),
+    ("Ctrl+scroll", "zoom at pointer"),
+    ("drag", "pan (Alt+scroll for horizontal)"),
+    ("+ / -", "zoom at centre"),
+    ("h j k l", "pan"),
     ("0 / f", "fit to window"),
     ("1", "actual pixels (100%)"),
     ("r / R", "rotate ↻ / ↺"),
@@ -30,8 +34,8 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 const HINTS: &[(&str, &str)] = &[
-    ("wheel/+-", "zoom"),
-    ("drag/hjkl", "pan"),
+    ("+/-", "zoom"),
+    ("hjkl", "pan"),
     ("0", "fit"),
     ("1", "100%"),
     ("r", "rotate"),
@@ -289,9 +293,43 @@ fn grid_window(grid: f64, avail: f64, center: f64) -> (u32, u32, u32, f64) {
 const NUDGE_DELAY: Duration = Duration::from_millis(150);
 const NUDGES: u8 = 2;
 
-/// Zoom factor per mouse-wheel notch / key press.
-const WHEEL_STEP: f64 = 1.15;
+// Trackpads often emit many scroll events per gesture.
+const WHEEL_STEP: f64 = 1.08;
+// shw-touch reports magnification as fine Ctrl+Alt wheel steps.
+const PINCH_STEP: f64 = 1.02;
 const KEY_STEP: f64 = 1.25;
+
+#[derive(Debug, PartialEq)]
+enum Scroll {
+    Pan(f64, f64),
+    Zoom(f64),
+}
+
+// Unmodified two-finger scrolling always pans on both axes.
+fn scroll_action(kind: MouseEventKind, mods: KeyModifiers) -> Option<Scroll> {
+    use MouseEventKind::*;
+    let direction = match kind {
+        ScrollLeft => return Some(Scroll::Pan(-1.0, 0.0)),
+        ScrollRight => return Some(Scroll::Pan(1.0, 0.0)),
+        ScrollUp => -1.0,
+        ScrollDown => 1.0,
+        _ => return None,
+    };
+    let step = if mods.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        PINCH_STEP
+    } else if mods.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
+        return Some(Scroll::Pan(direction, 0.0));
+    } else if mods.contains(KeyModifiers::CONTROL) {
+        WHEEL_STEP
+    } else {
+        return Some(Scroll::Pan(0.0, direction));
+    };
+    Some(Scroll::Zoom(if direction < 0.0 {
+        step
+    } else {
+        1.0 / step
+    }))
+}
 
 struct Viewer<'a> {
     ctx: &'a Ctx,
@@ -1113,7 +1151,7 @@ impl<'a> Viewer<'a> {
             self.zoom * 100.0
         );
         let mut s = status_bar(&self.ctx.theme, ws.rows - 1, ws.cols, "IMG", &left, &right);
-        let mut hints: Vec<(&str, &str)> = HINTS.to_vec();
+        let mut hints = HINTS.to_vec();
         if self.transparent {
             hints.push(("b", "bg"));
         }
@@ -1196,8 +1234,12 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
         if dirty {
             if v.help {
                 v.clear();
+                let mut help = HELP.to_vec();
+                if ctx.env.touch {
+                    help[1] = ("spread / pinch", "zoom in / out at centre");
+                }
                 ctx.write(
-                    help_screen(&ctx.theme, ws.cols, ws.rows, "shw — image viewer", HELP)
+                    help_screen(&ctx.theme, ws.cols, ws.rows, "shw — image viewer", &help)
                         .as_bytes(),
                 );
             } else if moved && v.inline {
@@ -1311,23 +1353,21 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     dirty = true;
                 }
                 Event::Mouse(m) => {
-                    let anchor = Some((
-                        m.column as f64 * cw + cw / 2.0,
-                        m.row as f64 * ch + ch / 2.0,
-                    ));
+                    if let Some(action) = scroll_action(m.kind, m.modifiers) {
+                        match action {
+                            Scroll::Pan(dx, dy) => v.pan(dx * cw, dy * ch),
+                            Scroll::Zoom(factor) => {
+                                let anchor =
+                                    ((m.column as f64 + 0.5) * cw, (m.row as f64 + 0.5) * ch);
+                                v.zoom_by(ws, factor, Some(anchor));
+                            }
+                        }
+                        dirty = true;
+                        moved = true;
+                        interactive = true;
+                        continue;
+                    }
                     match m.kind {
-                        MouseEventKind::ScrollUp => {
-                            v.zoom_by(ws, WHEEL_STEP, anchor);
-                            dirty = true;
-                            moved = true;
-                            interactive = true;
-                        }
-                        MouseEventKind::ScrollDown => {
-                            v.zoom_by(ws, 1.0 / WHEEL_STEP, anchor);
-                            dirty = true;
-                            moved = true;
-                            interactive = true;
-                        }
                         MouseEventKind::Down(MouseButton::Left) => v.drag = Some((m.column, m.row)),
                         MouseEventKind::Drag(MouseButton::Left) => {
                             if let Some((x, y)) = v.drag {
@@ -1346,6 +1386,7 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     }
                 }
                 Event::Key(k) => {
+                    let was_dirty = dirty;
                     let (aw, ah) = v.area(ws);
                     let big = if k.modifiers.contains(KeyModifiers::SHIFT) {
                         0.5
@@ -1445,7 +1486,7 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                             break;
                         }
                         KeyCode::Char('?') => v.help = true,
-                        _ => dirty = false,
+                        _ => dirty = was_dirty,
                     }
                 }
                 _ => {}
@@ -1509,6 +1550,34 @@ mod tests {
         clamp_centre, grid_window, next_boundary, placeholder_frame, placeholder_heads,
         visible_span,
     };
+
+    #[test]
+    fn image_bar_uses_keyboard_shortcuts() {
+        let keys: Vec<_> = super::HINTS.iter().map(|hint| hint.0).collect();
+        assert_eq!(keys, ["+/-", "hjkl", "0", "1", "r", "n/p"]);
+    }
+
+    #[test]
+    fn trackpad_pan_and_zoom() {
+        use super::{scroll_action, KeyModifiers as Mod, MouseEventKind::*, Scroll::*};
+        let plain = Mod::empty();
+        assert_eq!(scroll_action(ScrollUp, plain), Some(Pan(0., -1.)));
+        assert_eq!(scroll_action(ScrollDown, plain), Some(Pan(0., 1.)));
+        assert_eq!(scroll_action(ScrollLeft, plain), Some(Pan(-1., 0.)));
+        assert_eq!(scroll_action(ScrollRight, plain), Some(Pan(1., 0.)));
+        assert_eq!(scroll_action(ScrollDown, Mod::ALT), Some(Pan(1., 0.)));
+        assert_eq!(scroll_action(Moved, plain), None);
+        let pinch = Mod::CONTROL | Mod::ALT;
+        assert_eq!(scroll_action(ScrollUp, pinch), Some(Zoom(1.02)));
+        assert_eq!(scroll_action(ScrollDown, pinch), Some(Zoom(1.0 / 1.02)));
+        let Some(Zoom(up)) = scroll_action(ScrollUp, Mod::CONTROL) else {
+            panic!()
+        };
+        let Some(Zoom(down)) = scroll_action(ScrollDown, Mod::CONTROL) else {
+            panic!()
+        };
+        assert!(up > 1.0 && (up * down - 1.0).abs() < 1e-12);
+    }
 
     #[test]
     fn preview_rounding_bounds_error_and_preserves_alpha() {

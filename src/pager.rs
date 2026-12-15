@@ -40,7 +40,7 @@ pub trait Source {
 
 const HELP: &[(&str, &str)] = &[
     ("j / k / ↓ / ↑", "scroll line"),
-    ("wheel", "scroll"),
+    ("two fingers / wheel", "scroll"),
     (
         "mouse drag",
         "select text (Shift+drag in tmux; copy with ⌘C / Ctrl+Shift+C)",
@@ -286,6 +286,9 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
         }
         let mut nav = None;
         for ev in evs {
+            // A diagonal swipe may end with a horizontal event. It must not
+            // discard an earlier vertical scroll or a pending image redraw.
+            let was_dirty = dirty;
             dirty = true;
             if let Some(input) = &mut st.input {
                 if let Event::Key(k) = &ev {
@@ -320,9 +323,9 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
                     relayout(ctx, src, &mut doc, &mut st, ws);
                 }
                 Event::Mouse(m) => match m.kind {
-                    MouseEventKind::ScrollDown => st.top = (st.top + 3).min(max_top),
-                    MouseEventKind::ScrollUp => st.top = st.top.saturating_sub(3),
-                    _ => dirty = false,
+                    MouseEventKind::ScrollDown => st.top = (st.top + 1).min(max_top),
+                    MouseEventKind::ScrollUp => st.top = st.top.saturating_sub(1),
+                    _ => dirty = was_dirty,
                 },
                 Event::Key(k) => {
                     if is_quit(&ev) {
@@ -381,10 +384,10 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
                             nav = Some(Nav::Prev);
                             break;
                         }
-                        _ => dirty = false,
+                        _ => dirty = was_dirty,
                     }
                 }
-                _ => dirty = false,
+                _ => dirty = was_dirty,
             }
         }
         if let Some(n) = nav {

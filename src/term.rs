@@ -73,6 +73,8 @@ pub fn stdout_is_tty() -> bool {
 pub struct Env {
     pub tmux: bool,
     pub ssh: bool,
+    /// A shw-touch launcher forwards native magnification events.
+    pub touch: bool,
     /// fzf preview window size (columns, lines) when running as an fzf previewer.
     pub fzf: Option<(u16, u16)>,
     pub term: String,
@@ -91,6 +93,7 @@ impl Env {
         };
         Env {
             tmux: !var("TMUX").is_empty() || var("TERM").starts_with("tmux"),
+            touch: var("SHW_TOUCH") == "1",
             ssh: !var("SSH_CONNECTION").is_empty()
                 || !var("SSH_TTY").is_empty()
                 || !var("SSH_CLIENT").is_empty(),

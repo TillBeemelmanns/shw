@@ -23,7 +23,7 @@ shw ~/Pictures         # browse a folder (n / p)
 - **Images**: PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, QOI, TGA, DDS, HDR, PNM and **SVG** (rendered as vectors,
   so they stay sharp at any zoom). HEIC, AVIF, JXL and RAW work through `ffmpeg` if it is installed.
   - Images are drawn **1:1 at native pixel resolution** with Lanczos3 SIMD resampling and EXIF orientation.
-  - **Zoom** with the mouse wheel (anchored at the pointer) or `+` / `-`. Pan by dragging or with `hjkl`.
+  - **Zoom** with Ctrl-scroll or `+` / `-`. Pan with two fingers, by dragging or with `hjkl`.
     `0` fits the window, `1` shows actual pixels. Above 400 % pixels are drawn crisp (nearest neighbour).
   - Transparent images can be shown over a white or black background (`b` toggles transparent / white / black).
   - Animated GIF, WebP and APNG playback. Neighbouring files are decoded in the background, so `n` / `p` feel instant.
@@ -122,8 +122,8 @@ With no arguments, `shw` reads stdin if it is piped, otherwise opens `README.md`
 
 | Image viewer | | Video player | | Markdown / code | |
 |---|---|---|---|---|---|
-| wheel, `+` `-` | zoom | `space` | play / pause | `j` `k` wheel | scroll |
-| drag, `hjkl` | pan | `←` `→` | ∓ 5 s | `space` `b` | page |
+| `+` `-` | zoom | `space` | play / pause | `j` `k` wheel | scroll |
+| `hjkl` | pan | `←` `→` | ∓ 5 s | `space` `b` | page |
 | `0` / `f` | fit | `↓` `↑` | ∓ 30 s | `d` `u` | half page |
 | `1` | 100 % | click bar | seek | `g` `G` | top / bottom |
 | `r` `R` | rotate | wheel, `+` `-` `0` | zoom | `/` `n` `N` | search |
@@ -133,6 +133,32 @@ With no arguments, `shw` reads stdin if it is piped, otherwise opens `README.md`
 | `?` | help | `?` | help | `?` | help |
 
 `q` or `Esc` quits everywhere. The bottom line of every viewer lists its keys.
+
+### Trackpad controls
+
+Slide two fingers to pan an image in either direction. For terminals that only forward
+vertical scrolling, Alt-scroll pans sideways. In Markdown, two-finger scrolling moves the
+document vertically. Inside tmux, enable `set -g mouse on`.
+
+**Pinch to zoom on macOS over SSH.** Standard terminal input carries scrolling but no
+distinct pinch event. The macOS release archives include `shw-touch` (macOS 12+ on Apple Silicon, macOS 14+ on Intel).
+The install script installs it alongside `shw`. Run the following command on your Mac.
+The remote host needs shw v0.2.19 or later at `~/.local/bin/shw`.
+
+```sh
+shw-touch my-server /path/to/photo.png
+```
+
+If you installed with Cargo, build the launcher separately from a source checkout with
+`swiftc -O tools/shw-touch.swift -o ~/.cargo/bin/shw-touch`.
+
+The bottom bar shows keyboard shortcuts. Press `?` for gesture instructions.
+Keyboard and trackpad controls work together without switching modes.
+
+Spread two fingers to zoom in around the centre of the view, pinch together to zoom out,
+and slide to pan. The launcher observes macOS magnification events while the launching
+terminal app is frontmost. Use one viewer at a time in that app. Press `q` to close the
+viewer and stop the launcher. In ordinary SSH sessions, use Ctrl-scroll to zoom.
 
 ## Integrations
 
@@ -237,7 +263,7 @@ fonts, images, layout, first frame) after you quit.
 
 1. Bump `version` in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
 2. Commit the version bump, then push the branch and matching tag together. For example,
-   `git tag v0.2.18 && git push --atomic origin main refs/tags/v0.2.18`.
+   `git tag v0.2.19 && git push --atomic origin main refs/tags/v0.2.19`.
 3. The [release workflow](.github/workflows/release.yml) builds binaries for all targets, creates the GitHub release with
    checksums and completions, and publishes to crates.io. It needs a `CARGO_REGISTRY_TOKEN` repository secret.
 

@@ -78,6 +78,15 @@ jobs:
           bin="target/${{ matrix.target }}/release/shw"
           mkdir -p "dist/${name}/completions"
           cp "$bin" README.md LICENSE "dist/${name}/"
+          if [[ "${{ matrix.target }}" == *-apple-darwin ]]; then
+            # Newer Apple SDKs omit Intel slices of Swift compatibility libraries.
+            swift_target=x86_64-apple-macosx14.0
+            if [[ "${{ matrix.target }}" == aarch64-* ]]; then swift_target=arm64-apple-macosx12.0; fi
+            swiftc -O -target "$swift_target" tools/shw-touch.swift -o "dist/${name}/shw-touch"
+            if [[ "$swift_target" == "$(uname -m)"-* ]]; then
+              "dist/${name}/shw-touch" --self-test
+            fi
+          fi
           # completions need a binary that runs on the build host
           gen="$bin"
           if ! "$gen" --version > /dev/null 2>&1; then

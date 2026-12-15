@@ -61,6 +61,11 @@ tar -xzf "$TMPDIR/shw.tar.gz" -C "$TMPDIR"
 mkdir -p "$DEST"
 install -m 755 "$TMPDIR/$TARGET/shw" "$DEST/shw"
 
+# Older macOS releases and Linux archives contain only the viewer.
+if [ "$OS" = Darwin ] && [ -f "$TMPDIR/$TARGET/shw-touch" ]; then
+    install -m 755 "$TMPDIR/$TARGET/shw-touch" "$DEST/shw-touch"
+fi
+
 # Shell completions (best effort)
 if [ -d "$TMPDIR/$TARGET/completions" ]; then
     mkdir -p "$HOME/.local/share/zsh/site-functions" "$HOME/.local/share/bash-completion/completions" "$HOME/.config/fish/completions" 2>/dev/null || true
