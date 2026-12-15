@@ -363,6 +363,7 @@ fn md_opts<'a>(ctx: &'a Ctx, ws: WinSize, width: usize, wait: bool) -> LayoutOpt
         graphics: ctx.caps.graphics,
         offline: ctx.opts.offline,
         wait,
+        remote_scroll: !wait && ctx.kitty.network && ctx.kitty.inline(),
         max_img_h: (ws.rows.saturating_sub(3).max(4) as f64) * ch,
         fg: match (ctx.theme.page, ctx.caps.fg) {
             (Some((fg, _)), _) => fg,

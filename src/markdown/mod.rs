@@ -44,6 +44,8 @@ pub struct LayoutOpts<'a> {
     pub offline: bool,
     /// Wait for downloads instead of showing the document without them first.
     pub wait: bool,
+    /// Interactive SSH sessions only upload short strips as they scroll into view.
+    pub remote_scroll: bool,
     /// Height of one screen in pixels. Diagrams, animations and pictures in
     /// table cells are shrunk to fit it; other images are cut into strips of it.
     pub max_img_h: f64,
@@ -1577,11 +1579,17 @@ impl<'a> Renderer<'a> {
         };
         let cols = (raster.w as f64 / cw_px).ceil().max(1.0) as u32;
         let rows = (raster.h as f64 / ch_px).ceil().max(1.0) as u32;
-        // Taller than the screen: one image per screenful. Only the strips in
-        // view are sent, and each stays within the terminal's limits (kitty:
-        // 10000 px, 297 placeholder rows).
+        // Only send strips that intersect the viewport. Keep local and inline
+        // strips large and within the terminal's placeholder limits.
         let strip = (self.o.max_img_h / ch_px).floor().clamp(1.0, 250.0) as u32;
         if rows > strip && anim.is_none() {
+            // A single visible line should not cost a screenful over SSH.
+            // Slice the finished raster on cell boundaries, never resample it.
+            let strip = if self.o.remote_scroll {
+                strip.div_ceil(6).clamp(4, 12).min(strip)
+            } else {
+                strip
+            };
             let y = |row: u32| (row as f64 * ch_px).round() as u32;
             for top in (0..rows).step_by(strip as usize) {
                 let n = strip.min(rows - top);
@@ -2527,6 +2535,7 @@ mod tests {
             graphics: false,
             offline: true,
             wait: true,
+            remote_scroll: false,
             max_img_h: 400.0,
         };
         let mut m = Markdown::new(md.to_string(), Base::Dir(".".into()));
@@ -2708,6 +2717,7 @@ mod tests {
                 graphics: true,
                 offline: true,
                 wait: true,
+                remote_scroll: false,
                 max_img_h: 400.0,
             };
             let (events, _) = parse(md);
@@ -2731,6 +2741,7 @@ mod tests {
             graphics: true,
             offline: true,
             wait: true,
+            remote_scroll: false,
             max_img_h: 400.0,
         };
         let md = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"a.png\">\n\ntext\n\n<img src=\"logo.png\">\n";
@@ -2763,6 +2774,7 @@ mod tests {
             graphics: false,
             offline: true,
             wait: true,
+            remote_scroll: false,
             max_img_h: 400.0,
         };
         let (mut assets, base) = (Assets::default(), Base::Dir(".".into()));
@@ -2874,10 +2886,26 @@ mod tests {
             graphics: true,
             offline: true,
             wait: true,
+            remote_scroll: false,
             max_img_h: 400.0,
         };
         let md = "<img src=\"p.svg\" width=\"100%\">\n";
-        let doc = Markdown::new(md.into(), Base::Dir(dir.clone())).layout(&o);
+        let mut markdown = Markdown::new(md.into(), Base::Dir(dir.clone()));
+        let doc = markdown.layout(&o);
+        let remote = markdown.layout(&LayoutOpts {
+            remote_scroll: true,
+            ..o
+        });
+        assert_eq!(doc.rows.len(), remote.rows.len());
+        assert!(remote
+            .images
+            .iter()
+            .all(|im| im.rows <= 4 && im.raster.h == im.rows * 20));
+        assert!(doc
+            .images
+            .iter()
+            .flat_map(|im| &im.raster.data)
+            .eq(remote.images.iter().flat_map(|im| &im.raster.data)));
         let _ = std::fs::remove_dir_all(&dir);
         // 600x1010 px, rounded to 51 rows (halves away from zero), in strips of 20
         let strips: Vec<_> = doc
@@ -2911,6 +2939,7 @@ mod tests {
             graphics: true,
             offline: true,
             wait: true,
+            remote_scroll: false,
             max_img_h: 400.0,
         };
         let md = "| a | b |\n|---|---|\n| ![x](p.svg) | text |\n| cap ![x](p.svg) | ![m](missing.png) |\n";

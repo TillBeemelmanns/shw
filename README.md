@@ -190,6 +190,8 @@ shw --completions fish > ~/.config/fish/completions/shw.fish
   reuse sharp regions at the same zoom and upload just the newly exposed strips. Panning back
   over cached regions needs no pixel upload. This works with and without tmux. At the edges
   or with fractional cell sizes, shw falls back to rendering the visible crop.
+  In interactive Markdown previews, tall images load in short strips as you scroll. Unchanged
+  images can stay in the terminal when other images finish loading or the layout changes.
   Video frames are capped at
   640×360 and 30 fps for smooth playback over a network, and the terminal scales them up.
 - **tmux**: optimized for it, locally and over ssh. Enable passthrough with `set -g allow-passthrough on`; shw then

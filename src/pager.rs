@@ -68,9 +68,7 @@ const HINTS: &[(&str, &str)] = &[
 ];
 const EDIT_HINT: (&str, &str) = ("e", "edit");
 
-/// Free every image the terminal holds for this document. Image data is
-/// always re-sent when it becomes visible again, so nothing relies on the
-/// terminal keeping images that have no placement (Ghostty frees those).
+/// Free every image the terminal holds for this document.
 fn free_images(ctx: &Ctx, doc: &mut Doc, out: &mut Vec<u8>) {
     for im in &mut doc.images {
         if im.sent {
@@ -90,7 +88,8 @@ fn send_image(ctx: &Ctx, out: &mut Vec<u8>, im: &mut DocImage) {
     } else {
         format!("a=t,i={}", im.id)
     };
-    ctx.kitty.transmit(out, &im.raster, &control);
+    ctx.kitty
+        .transmit_frame(out, &im.raster, &control, im.anim.is_some());
     im.sent = true;
 }
 
@@ -184,17 +183,46 @@ fn advance_animations(ctx: &Ctx, doc: &mut Doc, st: &mut State) -> bool {
     changed
 }
 
-/// Lay the document out again (new size, theme or content) and keep the
-/// reading position. The old images are freed with the next frame.
+/// Carry static uploads through background image arrivals and resizes.
+/// Match the actual pixels as well as the cell geometry. The Markdown
+/// renderer shares whole rasters but rebuilds strips on each layout.
+fn reuse_uploads(old: &mut Doc, new: &mut Doc, top: usize, view: usize) {
+    for im in new.images.iter_mut().filter(|im| {
+        im.anim.is_none() && im.start < top + view && im.start + im.rows as usize > top
+    }) {
+        if let Some(prev) = old.images.iter_mut().find(|p| {
+            p.sent
+                && p.anim.is_none()
+                && (p.cols, p.rows) == (im.cols, im.rows)
+                && (Arc::ptr_eq(&p.raster, &im.raster)
+                    || (p.raster.w == im.raster.w
+                        && p.raster.h == im.raster.h
+                        && p.raster.ch == im.raster.ch
+                        && p.raster.data == im.raster.data))
+        }) {
+            im.id = prev.id;
+            im.sent = true;
+            prev.sent = false;
+        }
+    }
+}
+
+/// Keep the reading position and free superseded uploads with the next draw.
 fn relayout(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State, ws: WinSize) {
-    free_images(ctx, doc, &mut st.stale);
     let position = doc.locate(st.top);
     let fraction = st.top as f64 / doc.rows.len().max(1) as f64;
-    *doc = src.layout(ctx, ws);
+    let mut next = src.layout(ctx, ws);
+    let view = ws.rows.saturating_sub(CHROME_ROWS).max(1) as usize;
     st.top = match position {
-        Some(p) => doc.row_of(p),
-        None => (fraction * doc.rows.len() as f64) as usize,
-    };
+        Some(p) => next.row_of(p),
+        None => (fraction * next.rows.len() as f64) as usize,
+    }
+    .min(next.rows.len().saturating_sub(view));
+    if ctx.kitty.network && ctx.kitty.inline() {
+        reuse_uploads(doc, &mut next, st.top, view);
+    }
+    free_images(ctx, doc, &mut st.stale);
+    *doc = next;
 }
 
 struct State {
@@ -363,7 +391,7 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
             break n;
         }
     };
-    let mut out = Vec::new();
+    let mut out = std::mem::take(&mut st.stale);
     free_images(ctx, &mut doc, &mut out);
     out.extend_from_slice(b"\x1b[0m\x1b[2J");
     out.extend_from_slice(MOUSE_TO_APP);
@@ -459,12 +487,19 @@ fn draw(
         return;
     }
 
-    // Images that scrolled out of view are freed (and re-sent if they come back);
-    // visible ones keep their data and get their placement replaced in place.
+    // Virtual placements remain valid without visible placeholder cells.
+    // Keep one screen on either side for reverse scrolling over SSH. Direct
+    // placements must be deleted when hidden (Ghostty can free their data).
     let (top, bottom) = (st.top, st.top + view);
     for im in &mut doc.images {
-        let visible = im.start < bottom && im.start + im.rows as usize > top;
-        if im.sent && !visible {
+        let margin = if ctx.kitty.network && ctx.kitty.placeholders && im.anim.is_none() {
+            view
+        } else {
+            0
+        };
+        let keep =
+            im.start < bottom + margin && im.start + im.rows as usize > top.saturating_sub(margin);
+        if im.sent && !keep {
             ctx.kitty.delete(&mut out, im.id);
             im.sent = false;
         }
@@ -640,4 +675,44 @@ pub fn print_doc(ctx: &Ctx, doc: &mut Doc, width: usize) {
         i += 1;
     }
     ctx.write(&out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::Raster;
+
+    fn add_image(doc: &mut Doc, value: u8, cols: u32) {
+        let raster = Arc::new(Raster {
+            w: 2,
+            h: 1,
+            ch: 3,
+            data: vec![value; 6],
+        });
+        doc.image(raster, 0, cols, 1, Vec::new(), String::new());
+    }
+
+    #[test]
+    fn relayout_reuses_matching_visible_upload_only_once() {
+        let mut old = Doc::default();
+        add_image(&mut old, 1, 2);
+        add_image(&mut old, 2, 2);
+        for im in &mut old.images {
+            im.sent = true;
+        }
+        let mut new = Doc::default();
+        add_image(&mut new, 1, 2); // above viewport
+        add_image(&mut new, 2, 1); // changed geometry
+        add_image(&mut new, 3, 2); // changed pixels
+        add_image(&mut new, 1, 2);
+        add_image(&mut new, 1, 2); // duplicate needs a distinct placement
+        reuse_uploads(&mut old, &mut new, 1, 4);
+        assert_eq!(
+            new.images.iter().map(|im| im.sent).collect::<Vec<_>>(),
+            [false, false, false, true, false]
+        );
+        assert_eq!(new.images[3].id, old.images[0].id);
+        assert!(!old.images[0].sent);
+        assert!(old.images[1].sent);
+    }
 }
