@@ -18,6 +18,7 @@ pub struct Opts {
     pub width: Option<u16>,
     pub height: Option<u16>,
     pub offline: bool,
+    pub lossless: bool,
     pub mute: bool,
     pub start: f64,
     pub looping: bool,

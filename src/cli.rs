@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "auto", value_name = "MODE")]
     pub transfer: TransferArg,
 
+    /// Preserve exact resized colours in downscaled SSH image previews.
+    #[arg(long, env = "SHW_LOSSLESS")]
+    pub lossless: bool,
+
     /// Use kitty Unicode placeholders (automatic inside tmux and fzf).
     #[arg(long)]
     pub placeholders: bool,

@@ -306,6 +306,7 @@ fn run() -> Result<()> {
             width: cli.width,
             height: cli.height,
             offline: cli.offline,
+            lossless: cli.lossless,
             mute: cli.mute,
             start: cli.start,
             looping: cli.looping,

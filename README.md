@@ -104,6 +104,7 @@ shw [OPTIONS] [FILE]...
   -W, --width <COLS>     inline width in cells (default: terminal or fzf preview)
   -H, --height <ROWS>    inline height in cells
       --upscale          enlarge small images to fill the inline area
+      --lossless         keep exact resized colours in SSH previews
       --theme <THEME>    auto | dark | light
       --transfer <MODE>  auto | direct | file | shm
       --placeholders     use kitty Unicode placeholders (automatic in tmux / fzf)
@@ -180,10 +181,16 @@ shw --completions fish > ~/.config/fish/completions/shw.fish
 | Konsole | ✅ basic |
 | others | ❌ `shw` reports that the protocol is missing |
 
-- **ssh**: works out of the box. Data is sent inline and PNG-compressed. When you zoom or pan an image,
-  shw reuses the frame already on screen and lets the terminal scale and move it (a few bytes per step).
-  One sharp frame follows when you stop; above 100 % it carries only the visible pixels at the image's own
-  resolution and the terminal scales them, and it is cancelled if you move again. Video frames are capped at
+- **ssh**: works out of the box. Data is sent inline and PNG-compressed. Downscaled still images
+  use a single Lanczos resize from the original. To reduce traffic, shw rounds RGB values by at most
+  2 out of 255 in these previews, including inside tmux. Use `--lossless` or `SHW_LOSSLESS=true`
+  to keep exact resized colours. Alpha and views at 100% or above always retain full precision.
+  While you zoom or pan, the terminal moves and scales the current preview. When you pause,
+  shw sends sharper detail. For still rasters filling the viewport below 400% zoom, shw can
+  reuse sharp regions at the same zoom and upload just the newly exposed strips. Panning back
+  over cached regions needs no pixel upload. This works with and without tmux. At the edges
+  or with fractional cell sizes, shw falls back to rendering the visible crop.
+  Video frames are capped at
   640×360 and 30 fps for smooth playback over a network, and the terminal scales them up.
 - **tmux**: optimized for it, locally and over ssh. Enable passthrough with `set -g allow-passthrough on`; shw then
   uses Unicode placeholders automatically. Zooming and panning only rewrite placeholder cells (plain text that

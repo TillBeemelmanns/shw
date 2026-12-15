@@ -1,6 +1,8 @@
 //! Interactive image viewer with pixel-exact rendering, zoom (mouse wheel at
 //! the pointer, + / -), panning (drag, hjkl) and animated GIF/WebP/APNG.
 
+mod patches;
+
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -317,6 +319,7 @@ struct Viewer<'a> {
     bg: Background,
     /// Pixels travel inline in the terminal stream (`Kitty::inline`).
     inline: bool,
+    cache: patches::Cache,
     proxy: Option<Proxy>,
     /// The whole-picture proxy, kept in the terminal while a regional proxy
     /// is in use, so zooming back out needs no upload.
@@ -586,7 +589,7 @@ impl<'a> Viewer<'a> {
         let id = next_id();
         self.ctx
             .kitty
-            .transmit(out, &raster, &format!("a=t,i={id}"));
+            .transmit_frame(out, &raster, &format!("a=t,i={id}"), true);
         crate::app::trace(format!(
             "proxy uploaded: {pw}x{ph} of region {:.0}x{:.0}",
             region.2, region.3
@@ -753,6 +756,7 @@ impl<'a> Viewer<'a> {
         };
         out.extend_from_slice(text.as_bytes());
         self.cells = Some(key);
+        self.cache.hide(self.ctx, &mut out);
         if self.shown {
             k.delete(&mut out, self.ids[self.cur]);
             self.shown = false;
@@ -811,6 +815,7 @@ impl<'a> Viewer<'a> {
                 "a=p,i={id},p=1,x={x},y={y},w={w},h={h},{size}X={xo},Y={yo},C=1,{Z_BELOW_BG},q=2"
             ),
         );
+        self.cache.hide(self.ctx, &mut out);
         if self.shown {
             k.delete(&mut out, self.ids[self.cur]);
             self.shown = false;
@@ -866,6 +871,11 @@ impl<'a> Viewer<'a> {
         let (aw, ah) = self.area(ws);
         let z = self.zoom;
         let (crop, (disp_w, disp_h), voff) = self.view(ws);
+        if interruptible {
+            if let Some(result) = self.refine_patches(ws, crop) {
+                return result;
+            }
+        }
         let (dw, dh) = (
             disp_w.round().max(1.0) as u32,
             disp_h.round().max(1.0) as u32,
@@ -885,7 +895,13 @@ impl<'a> Viewer<'a> {
         let mut cells: Option<(u32, u32)> = None;
         // Screen offset of the frame in the image area (pixels).
         let mut off = voff;
-        let (level, scale) = self.source_for(z);
+        // Repeated bilinear mip reductions soften fine detail. SSH only
+        // sends a settled frame, so resample it once from the original.
+        let (level, scale) = if self.ctx.kitty.network {
+            (0, 1.0)
+        } else {
+            self.source_for(z)
+        };
         let raster: Cow<Raster> = if scaled {
             let ((cols, rows), (sx, sy, sw, sh), cell_off) = self.cell_fit(ws, crop, voff);
             off = cell_off;
@@ -927,10 +943,15 @@ impl<'a> Viewer<'a> {
                 Cow::Owned(resize_region(src, crop, dw, dh, f))
             }
         };
-        let raster = match self.bg.color() {
+        let mut raster = match self.bg.color() {
             Some(c) if raster.ch == 4 => Cow::Owned(raster.flatten(c)),
             _ => raster,
         };
+        if compact_preview(self.ctx, &self.pic, z) {
+            if let Cow::Owned(img) = &mut raster {
+                round_preview_colours(img);
+            }
+        }
         let (rw, rh) = (raster.w, raster.h);
         crate::app::trace(format!(
             "render {rw}x{rh} for {dw}x{dh} {filter:?}: pixels ready"
@@ -952,11 +973,12 @@ impl<'a> Viewer<'a> {
             // Same window offset as the proxy grid uses, so nothing shifts.
             let col0 = (off.0 / cw).round().clamp(0.0, (ac - cols as f64).max(0.0)) as u32;
             let row0 = (off.1 / ch).round().clamp(0.0, (ar - rows as f64).max(0.0)) as u32;
-            k.transmit(
+            k.transmit_frame(
                 &mut out,
                 &raster,
                 // p=1 so a later proxy grid can replace this placement.
                 &format!("a=T,U=1,i={new_id},p=1,c={cols},r={rows}"),
+                self.pic.is_animated(),
             );
             out.extend_from_slice(
                 placeholder_frame(
@@ -987,14 +1009,18 @@ impl<'a> Viewer<'a> {
             out.extend_from_slice(
                 format!("\x1b[{};{}H", row as u32 + 1, col as u32 + 1).as_bytes(),
             );
-            k.transmit(
+            k.transmit_frame(
                 &mut out,
                 &raster,
                 &format!(
                     "a=T,i={new_id},p=1,{size}X={xo},Y={yo},C=1,{}",
                     crate::kitty::Z_BELOW_BG
                 ),
+                self.pic.is_animated(),
             );
+        }
+        if !interruptible {
+            self.cache.clear(self.ctx, &mut out);
         }
         let before = (self.cur, self.shown, self.on_proxy);
         if self.shown {
@@ -1041,6 +1067,11 @@ impl<'a> Viewer<'a> {
     /// them on its next redraw (e.g. after a mouse click); a placement change
     /// triggers that redraw.
     fn nudge(&mut self) {
+        let mut placements = Vec::new();
+        self.cache.nudge(self.ctx, &mut placements);
+        if !placements.is_empty() {
+            self.ctx.write(&placements);
+        }
         if let (true, false, Some((id, _, _, rows, cols))) = (self.shown, self.on_proxy, self.cells)
         {
             if id == self.ids[self.cur] {
@@ -1096,6 +1127,7 @@ impl<'a> Viewer<'a> {
     fn clear(&mut self) {
         let mut out = Vec::new();
         self.drop_all_proxies(&mut out);
+        self.cache.clear(self.ctx, &mut out);
         for id in self.ids {
             self.ctx.kitty.delete(&mut out, id);
         }
@@ -1132,6 +1164,7 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
         transparent,
         bg: Background::from_u8(BACKGROUND.load(Ordering::Relaxed)),
         inline: ctx.kitty.inline(),
+        cache: patches::Cache::default(),
         proxy: None,
         spare: None,
         on_proxy: false,
@@ -1174,7 +1207,14 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     // Nothing new on screen until the sharp frame.
                     v.on_proxy = false;
                 }
-                v.hq_due = Some(Instant::now() + settle);
+                // A cached view only needs placements. Keep a short debounce
+                // for bursts of input, especially under tmux.
+                let delay = if v.on_proxy && v.cached_view(ws) {
+                    Duration::from_millis(50)
+                } else {
+                    settle
+                };
+                v.hq_due = Some(Instant::now() + delay);
             } else {
                 // While zooming / dragging, draw with a fast filter; refine when idle.
                 let fast = !v.inline && interactive && v.last_render > Duration::from_millis(20);
@@ -1312,6 +1352,16 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     } else {
                         0.15
                     };
+                    // Scaled placements move in cells. Keep keyboard steps
+                    // aligned with mouse drags and cached source rectangles.
+                    let (dx, dy) = if ctx.kitty.network && v.inline && v.zoom > 1.0 {
+                        (
+                            (aw * big / cw).round().max(1.0) * cw,
+                            (ah * big / ch).round().max(1.0) * ch,
+                        )
+                    } else {
+                        (aw * big, ah * big)
+                    };
                     dirty = true;
                     let pans_x =
                         matches!(k.code, KeyCode::Left | KeyCode::Right) && v.can_pan_x(ws);
@@ -1352,16 +1402,12 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                         }
                         KeyCode::Char('1') => v.set_zoom(ws, 1.0, None),
                         KeyCode::Char('2') => v.set_zoom(ws, 2.0, None),
-                        KeyCode::Char('h') | KeyCode::Char('H') => v.pan(-aw * big, 0.0),
-                        KeyCode::Char('l') | KeyCode::Char('L') => v.pan(aw * big, 0.0),
-                        KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => {
-                            v.pan(0.0, -ah * big)
-                        }
-                        KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => {
-                            v.pan(0.0, ah * big)
-                        }
-                        KeyCode::Left if v.can_pan_x(ws) => v.pan(-aw * big, 0.0),
-                        KeyCode::Right if v.can_pan_x(ws) => v.pan(aw * big, 0.0),
+                        KeyCode::Char('h') | KeyCode::Char('H') => v.pan(-dx, 0.0),
+                        KeyCode::Char('l') | KeyCode::Char('L') => v.pan(dx, 0.0),
+                        KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => v.pan(0.0, -dy),
+                        KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => v.pan(0.0, dy),
+                        KeyCode::Left if v.can_pan_x(ws) => v.pan(-dx, 0.0),
+                        KeyCode::Right if v.can_pan_x(ws) => v.pan(dx, 0.0),
                         KeyCode::Char('r') | KeyCode::Char('R') if v.pic.svg.is_none() => {
                             let times = if k.code == KeyCode::Char('r') { 1 } else { 3 };
                             for f in &mut v.pic.frames {
@@ -1413,6 +1459,26 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
     Ok(nav)
 }
 
+fn compact_preview(ctx: &Ctx, pic: &Picture, zoom: f64) -> bool {
+    ctx.kitty.network
+        && ctx.kitty.inline()
+        && !ctx.opts.lossless
+        && zoom < 1.0
+        && pic.svg.is_none()
+        && !pic.is_animated()
+}
+
+/// Round RGB to the nearest multiple of four for more repetitive PNG
+/// residuals. Preserve alpha and both endpoints, with at most two levels
+/// of error per channel. Only called on disposable resized buffers.
+fn round_preview_colours(img: &mut Raster) {
+    for pixel in img.data.chunks_exact_mut(img.ch as usize) {
+        for c in &mut pixel[..3] {
+            *c = if *c >= 254 { 255 } else { (*c + 2) & !3 };
+        }
+    }
+}
+
 /// Print an image inline (like `kitty +kitten icat`), fitted into `ws`.
 pub fn print_inline(ctx: &Ctx, pic: &Picture, ws: WinSize, upscale: bool) {
     let (cw, ch) = ws.cell();
@@ -1426,7 +1492,10 @@ pub fn print_inline(ctx: &Ctx, pic: &Picture, ws: WinSize, upscale: bool) {
         (iw * z).round().max(1.0) as u32,
         (ih * z).round().max(1.0) as u32,
     );
-    let raster = pic.render(dw, dh);
+    let mut raster = pic.render(dw, dh);
+    if compact_preview(ctx, pic, z) {
+        round_preview_colours(&mut raster);
+    }
     let cols = (dw as f64 / cw).ceil().max(1.0) as u32;
     let rows = (dh as f64 / ch).ceil().max(1.0) as u32;
     let mut doc = crate::doc::Doc::default();
@@ -1440,6 +1509,28 @@ mod tests {
         clamp_centre, grid_window, next_boundary, placeholder_frame, placeholder_heads,
         visible_span,
     };
+
+    #[test]
+    fn preview_rounding_bounds_error_and_preserves_alpha() {
+        for ch in [3, 4] {
+            let mut img = super::Raster {
+                w: 256,
+                h: 1,
+                ch,
+                data: (0..=255).flat_map(|v| vec![v; ch as usize]).collect(),
+            };
+            super::round_preview_colours(&mut img);
+            for (v, pixel) in img.data.chunks_exact(ch as usize).enumerate() {
+                for &c in &pixel[..3] {
+                    assert!(c.abs_diff(v as u8) <= 2);
+                    assert!(c == 255 || c % 4 == 0);
+                }
+                if ch == 4 {
+                    assert_eq!(pixel[3], v as u8);
+                }
+            }
+        }
+    }
 
     #[test]
     fn boundaries_skip_escaped_terminators() {

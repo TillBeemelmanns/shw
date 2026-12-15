@@ -224,6 +224,12 @@ impl Kitty {
     /// Transmit pixel data. `keys` contains the action and placement keys,
     /// e.g. `a=T,i=7,C=1`. Responses are always suppressed.
     pub fn transmit(&self, out: &mut Vec<u8>, img: &Raster, keys: &str) {
+        self.transmit_frame(out, img, keys, false);
+    }
+
+    /// Keep moving frames cheap to encode. For stills over SSH the smaller
+    /// transfer is worth spending more time in DEFLATE.
+    pub fn transmit_frame(&self, out: &mut Vec<u8>, img: &Raster, keys: &str, moving: bool) {
         let f = if img.ch == 4 { 32 } else { 24 };
         let base = format!("{keys},q=2,f={f},s={},v={}", img.w, img.h);
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -250,7 +256,12 @@ impl Kitty {
         // Over ssh, send PNG: its per-row prediction filters shrink photos far
         // more than zlib on raw pixels (~40% less), and fast PNG encodes quicker.
         if self.compress && img.data.len() > 4096 {
-            if let Some(png) = encode_png(img) {
+            let compression = if self.network && !moving {
+                CompressionType::Level(3)
+            } else {
+                CompressionType::Fast
+            };
+            if let Some(png) = encode_png(img, compression).filter(|p| p.len() < img.data.len()) {
                 let ctrl = format!("{keys},q=2,f=100");
                 self.write_chunks(out, &ctrl, b64.encode(png).as_bytes());
                 return;
@@ -285,15 +296,14 @@ impl Kitty {
     }
 }
 
-/// Fast, filtered PNG encoding of a raster (`None` if it fails).
-pub fn encode_png(img: &Raster) -> Option<Vec<u8>> {
+fn encode_png(img: &Raster, compression: CompressionType) -> Option<Vec<u8>> {
     let color = if img.ch == 4 {
         ExtendedColorType::Rgba8
     } else {
         ExtendedColorType::Rgb8
     };
     let mut png = Vec::with_capacity(img.data.len() / 2);
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+    PngEncoder::new_with_quality(&mut png, compression, FilterType::Adaptive)
         .write_image(&img.data, img.w, img.h, color)
         .ok()?;
     Some(png)
@@ -373,7 +383,7 @@ mod tests {
         k.transmit(&mut out, &img, "a=t,i=9");
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("\x1b_Ga=t,i=9,q=2,f=100,m="));
-        let png = encode_png(&img).unwrap();
+        let png = encode_png(&img, CompressionType::Fast).unwrap();
         let back = image::load_from_memory(&png).unwrap().to_rgb8();
         assert_eq!(back.into_raw(), img.data);
     }

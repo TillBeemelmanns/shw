@@ -706,10 +706,11 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                 let new_id = ids[1 - cur];
                 let k = &ctx.kitty;
                 if k.placeholders {
-                    k.transmit(
+                    k.transmit_frame(
                         &mut out,
                         &raster,
                         &format!("a=T,U=1,i={new_id},c={},r={}", lay.cols, lay.rows),
+                        true,
                     );
                     for r in 0..lay.rows {
                         out.extend_from_slice(
@@ -731,7 +732,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     } else {
                         String::new()
                     };
-                    k.transmit(
+                    k.transmit_frame(
                         &mut out,
                         &raster,
                         &format!(
@@ -740,6 +741,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                             lay.yo,
                             crate::kitty::Z_BELOW_BG
                         ),
+                        true,
                     );
                 }
                 if shown {
