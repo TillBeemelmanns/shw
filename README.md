@@ -23,7 +23,7 @@ shw ~/Pictures         # browse a folder (n / p)
 - **Images**: PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, QOI, TGA, DDS, HDR, PNM and **SVG** (rendered as vectors,
   so they stay sharp at any zoom). HEIC, AVIF, JXL and RAW work through `ffmpeg` if it is installed.
   - Images are drawn **1:1 at native pixel resolution** with Lanczos3 SIMD resampling and EXIF orientation.
-  - **Zoom** with Ctrl-scroll or `+` / `-`. Pan with two fingers, by dragging or with `hjkl`.
+  - **Zoom** at the pointer with the mouse wheel, or with `+` / `-`. Pan by dragging or with `hjkl`.
     `0` fits the window, `1` shows actual pixels. Above 400 % pixels are drawn crisp (nearest neighbour).
   - Transparent images can be shown over a white or black background (`b` toggles transparent / white / black).
   - Animated GIF, WebP and APNG playback. Neighbouring files are decoded in the background, so `n` / `p` feel instant.
@@ -136,8 +136,8 @@ With no arguments, `shw` reads stdin if it is piped, otherwise opens `README.md`
 
 ### Trackpad controls
 
-Slide two fingers to pan an image in either direction. For terminals that only forward
-vertical scrolling, Alt-scroll pans sideways. In Markdown, two-finger scrolling moves the
+Scroll vertically to zoom an image at the pointer and sideways to pan it. For terminals that
+only forward vertical scrolling, Alt-scroll pans sideways. In Markdown, two-finger scrolling moves the
 document vertically. Inside tmux, enable `set -g mouse on`.
 
 **Pinch to zoom on macOS over SSH.** Standard terminal input carries scrolling but no
@@ -158,7 +158,7 @@ Keyboard and trackpad controls work together without switching modes.
 Spread two fingers to zoom in around the centre of the view, pinch together to zoom out,
 and slide to pan. The launcher observes macOS magnification events while the launching
 terminal app is frontmost. Use one viewer at a time in that app. Press `q` to close the
-viewer and stop the launcher. In ordinary SSH sessions, use Ctrl-scroll to zoom.
+viewer and stop the launcher. In ordinary SSH sessions, scroll to zoom.
 
 ## Integrations
 

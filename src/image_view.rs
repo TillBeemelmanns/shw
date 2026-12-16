@@ -1,5 +1,5 @@
-//! Interactive image viewer with pixel-exact rendering, zoom (pinch or Ctrl-scroll at
-//! the pointer, + / -), panning (scroll, drag, hjkl) and animated GIF/WebP/APNG.
+//! Interactive image viewer with pixel-exact rendering, zoom (mouse wheel or pinch,
+//! + / -), panning (drag, hjkl) and animated GIF/WebP/APNG.
 
 mod patches;
 
@@ -18,10 +18,9 @@ use crate::term::WinSize;
 use crate::ui::{help_screen, hint_bar, status_bar};
 
 const HELP: &[(&str, &str)] = &[
-    ("two fingers", "pan horizontally and vertically"),
+    ("scroll", "zoom at pointer"),
     ("shw-touch", "launch on your Mac to enable pinch over SSH"),
-    ("Ctrl+scroll", "zoom at pointer"),
-    ("drag", "pan (Alt+scroll for horizontal)"),
+    ("drag", "pan (Alt+scroll or sideways scroll for horizontal)"),
     ("+ / -", "zoom at centre"),
     ("h j k l", "pan"),
     ("0 / f", "fit to window"),
@@ -305,7 +304,7 @@ enum Scroll {
     Zoom(f64),
 }
 
-// Unmodified two-finger scrolling always pans on both axes.
+// Vertical scrolling zooms (with or without Ctrl), sideways scrolling pans.
 fn scroll_action(kind: MouseEventKind, mods: KeyModifiers) -> Option<Scroll> {
     use MouseEventKind::*;
     let direction = match kind {
@@ -319,10 +318,8 @@ fn scroll_action(kind: MouseEventKind, mods: KeyModifiers) -> Option<Scroll> {
         PINCH_STEP
     } else if mods.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
         return Some(Scroll::Pan(direction, 0.0));
-    } else if mods.contains(KeyModifiers::CONTROL) {
-        WHEEL_STEP
     } else {
-        return Some(Scroll::Pan(0.0, direction));
+        WHEEL_STEP
     };
     Some(Scroll::Zoom(if direction < 0.0 {
         step
@@ -359,6 +356,9 @@ struct Viewer<'a> {
     inline: bool,
     cache: patches::Cache,
     proxy: Option<Proxy>,
+    /// Commands that free replaced proxies which placeholder cells on screen
+    /// still show; sent once the cells have been rewritten.
+    replaced: Vec<u8>,
     /// The whole-picture proxy, kept in the terminal while a regional proxy
     /// is in use, so zooming back out needs no upload.
     spare: Option<Proxy>,
@@ -589,6 +589,12 @@ impl<'a> Viewer<'a> {
             }
             self.spare = self.proxy.take();
             self.on_proxy = false;
+        } else if self.ctx.kitty.placeholders {
+            // Its cells stay on screen while the new pixels are on the way.
+            if let Some(old) = self.proxy.take() {
+                self.ctx.kitty.delete(&mut self.replaced, old.id);
+            }
+            self.on_proxy = false;
         } else {
             self.drop_proxy(out);
         }
@@ -730,8 +736,9 @@ impl<'a> Viewer<'a> {
     fn show_proxy_grid(&mut self, ws: WinSize) -> bool {
         let (iw, ih) = self.dims();
         let full = (0.0, 0.0, iw, ih);
+        // Pixel uploads go first: they change nothing on screen and can take a
+        // while, so they stay outside the synchronized update below.
         let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
-        out.extend_from_slice(b"\x1b[?2026h");
         let current = self
             .proxy
             .as_ref()
@@ -759,6 +766,7 @@ impl<'a> Viewer<'a> {
             return false;
         };
         let k = &self.ctx.kitty;
+        k.begin_update(&mut out);
         if let Some(p) = self.proxy.as_mut() {
             if p.grid != Some(layout.grid) {
                 // Replace the virtual placement (same image and placement id)
@@ -797,14 +805,14 @@ impl<'a> Viewer<'a> {
         out.extend_from_slice(text.as_bytes());
         self.cells = Some(key);
         self.cache.hide(self.ctx, &mut out);
-        if self.shown {
-            k.delete(&mut out, self.ids[self.cur]);
-            self.shown = false;
-        }
         self.on_proxy = true;
         out.extend_from_slice(self.status(ws).as_bytes());
-        out.extend_from_slice(b"\x1b[?2026l");
-        self.ctx.write(&out);
+        let mut end = std::mem::take(&mut self.replaced);
+        if self.shown {
+            k.delete(&mut end, self.ids[self.cur]);
+            self.shown = false;
+        }
+        k.end_update(out, end);
         true
     }
 
@@ -1174,7 +1182,7 @@ impl<'a> Viewer<'a> {
 
     /// Commands that free every image of this view.
     fn free(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.replaced);
         self.drop_all_proxies(&mut out);
         self.cache.clear(self.ctx, &mut out);
         for id in self.ids {
@@ -1220,6 +1228,7 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
         inline: ctx.kitty.inline(),
         cache: patches::Cache::default(),
         proxy: None,
+        replaced: Vec::new(),
         spare: None,
         drawn: false,
         on_proxy: false,
@@ -1581,8 +1590,8 @@ mod tests {
     fn trackpad_pan_and_zoom() {
         use super::{scroll_action, KeyModifiers as Mod, MouseEventKind::*, Scroll::*};
         let plain = Mod::empty();
-        assert_eq!(scroll_action(ScrollUp, plain), Some(Pan(0., -1.)));
-        assert_eq!(scroll_action(ScrollDown, plain), Some(Pan(0., 1.)));
+        assert_eq!(scroll_action(ScrollUp, plain), Some(Zoom(1.08)));
+        assert_eq!(scroll_action(ScrollDown, plain), Some(Zoom(1.0 / 1.08)));
         assert_eq!(scroll_action(ScrollLeft, plain), Some(Pan(-1., 0.)));
         assert_eq!(scroll_action(ScrollRight, plain), Some(Pan(1., 0.)));
         assert_eq!(scroll_action(ScrollDown, Mod::ALT), Some(Pan(1., 0.)));

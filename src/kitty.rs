@@ -290,6 +290,33 @@ impl Kitty {
         }
     }
 
+    /// Start an update of placements and placeholder cells that must appear
+    /// at once: a new placement with the old cells shows the wrong part of
+    /// the picture. tmux drops an application's synchronized-output markers,
+    /// so they are passed through to the terminal.
+    pub fn begin_update(&self, out: &mut Vec<u8>) {
+        self.push(out, "\x1b[?2026h");
+    }
+
+    /// Write `out` (which contains the update) and finish it. `end` holds
+    /// commands that must only run once the new cells are on screen.
+    pub fn end_update(&self, out: Vec<u8>, mut end: Vec<u8>) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(&out);
+        let _ = stdout.flush();
+        if self.tmux {
+            // tmux forwards passthrough at once but text only after parsing
+            // it. Its answer to a cursor position query says that the text is
+            // out, so what follows cannot overtake it.
+            drop(stdout);
+            let _ = crossterm::cursor::position();
+            stdout = std::io::stdout().lock();
+        }
+        self.push(&mut end, "\x1b[?2026l");
+        let _ = stdout.write_all(&end);
+        let _ = stdout.flush();
+    }
+
     /// Delete an image and free its data.
     pub fn delete(&self, out: &mut Vec<u8>, id: u32) {
         self.cmd(out, &format!("a=d,d=I,i={id},q=2"));
