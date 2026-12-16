@@ -338,16 +338,50 @@ pub fn parse_svg(data: &[u8], resources_dir: Option<&Path>) -> Result<resvg::usv
 
 /// Font fallback that looks for emoji in the emoji fonts first, not in
 /// whichever font happens to come first with a glyph for them.
-fn emoji_fallback() -> resvg::usvg::FallbackSelectionFn<'static> {
-    let default = resvg::usvg::FontResolver::default_fallback_selector();
-    Box::new(move |c, used, db| {
-        let emoji = db
-            .faces()
-            .filter(|_| c >= '\u{1F000}')
-            .find(|f| !used.contains(&f.id) && f.families.iter().any(|n| n.0.contains("Emoji")))
-            .map(|f| f.id);
-        emoji.or_else(|| default(c, used, db))
-    })
+struct EmojiFontResolver {
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
+    resolver: resvg::usvg::FontdbResolver,
+}
+
+impl EmojiFontResolver {
+    fn new(fontdb: Arc<resvg::usvg::fontdb::Database>) -> Self {
+        let resolver = resvg::usvg::FontdbResolver::new({
+            let fontdb = Arc::clone(&fontdb);
+            move || fontdb
+        });
+        Self { fontdb, resolver }
+    }
+}
+
+impl resvg::usvg::FontResolver for EmojiFontResolver {
+    fn select_font(&self, font: &resvg::usvg::Font) -> Option<resvg::usvg::FontKey> {
+        self.resolver.select_font(font)
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &resvg::usvg::Font,
+        used: &[resvg::usvg::FontKey],
+    ) -> Option<resvg::usvg::FontKey> {
+        let emoji = (c >= '\u{1F000}')
+            .then(|| {
+                self.fontdb
+                    .faces()
+                    .enumerate()
+                    .find(|(i, face)| {
+                        !used.contains(&resvg::usvg::FontKey(*i as u64))
+                            && face.families.iter().any(|name| name.0.contains("Emoji"))
+                    })
+                    .map(|(i, _)| resvg::usvg::FontKey(i as u64))
+            })
+            .flatten();
+        emoji.or_else(|| self.resolver.select_fallback(c, font, used))
+    }
+
+    fn load(&self, key: resvg::usvg::FontKey) -> Option<resvg::usvg::FontData> {
+        self.resolver.load(key)
+    }
 }
 
 fn parse_svg_with(
@@ -355,16 +389,16 @@ fn parse_svg_with(
     resources_dir: Option<&Path>,
     fontdb: Arc<resvg::usvg::fontdb::Database>,
 ) -> Result<resvg::usvg::Tree> {
+    let font_resolver = EmojiFontResolver::new(fontdb);
     let opt = resvg::usvg::Options {
         resources_dir: resources_dir.map(|p| p.to_path_buf()),
-        fontdb,
-        font_resolver: resvg::usvg::FontResolver {
-            select_font: resvg::usvg::FontResolver::default_font_selector(),
-            select_fallback: emoji_fallback(),
-        },
         ..Default::default()
     };
-    resvg::usvg::Tree::from_data(data, &opt).map_err(|e| anyhow!("invalid SVG: {e}"))
+    let resolvers = resvg::usvg::Resolvers {
+        font: &font_resolver,
+        ..Default::default()
+    };
+    resvg::usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| anyhow!("invalid SVG: {e}"))
 }
 
 /// Render the region `crop` of an SVG document into a `dw` x `dh` RGBA raster.
@@ -779,5 +813,11 @@ mod tests {
         assert_eq!((pic.width, pic.height), (20, 10));
         let r = pic.render(40, 20);
         assert_eq!(&r.data[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn parses_svg_text_with_font_resolver() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><text x="0" y="8">text</text></svg>"#;
+        assert!(parse_svg(svg, None).is_ok());
     }
 }
