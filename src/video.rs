@@ -622,7 +622,9 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
     let mut shown_second = -1i64;
     let mut starved = false;
     let mut step = false;
-    ctx.write(b"\x1b[0m\x1b[2J");
+    // Set until the first frame is drawn: the previous file stays on screen
+    // while ffmpeg starts.
+    let mut entering = Some(Instant::now());
 
     let nav = loop {
         // ---- follow the audio clock
@@ -693,7 +695,12 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
             need_status = true;
         }
 
-        if frame.is_some() || need_status {
+        let waiting = frame.is_none()
+            && !pipe.eof
+            && entering.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if (frame.is_some() || need_status) && !waiting {
+            let first = entering.take().is_some();
+            let has_frame = frame.is_some();
             let mut out: Vec<u8> = Vec::new();
             out.extend_from_slice(b"\x1b[?2026h");
             if let Some(f) = frame {
@@ -753,6 +760,15 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     let _ = pipe.spare.send(old);
                 }
             }
+            if first {
+                let keep = has_frame.then_some((lay.row, lay.col, lay.rows, lay.cols));
+                // direct placements have no cells of their own
+                let keep = keep.filter(|_| ctx.kitty.placeholders);
+                let rows = ws.rows.saturating_sub(CHROME_ROWS) as u32;
+                out.extend_from_slice(
+                    crate::app::erase_around(rows, ws.cols as u32, keep).as_bytes(),
+                );
+            }
             let m = msg.as_ref().map(|(s, _)| s.clone());
             let (s, bc) = status(
                 ctx,
@@ -769,6 +785,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
             bar_cols = bc;
             shown_second = clock.now() as i64;
             out.extend_from_slice(s.as_bytes());
+            crate::app::replace_previous(ctx, &mut out);
             out.extend_from_slice(b"\x1b[?2026l");
             ctx.write(&out);
             need_status = false;
@@ -932,7 +949,9 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     }
                     KeyCode::Char('?') => {
                         help = true;
+                        entering = None;
                         let mut out = Vec::new();
+                        crate::app::replace_previous(ctx, &mut out);
                         for id in ids {
                             ctx.kitty.delete(&mut out, id);
                         }
@@ -996,8 +1015,12 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
     for id in ids {
         ctx.kitty.delete(&mut out, id);
     }
-    out.extend_from_slice(b"\x1b[0m\x1b[2J");
-    ctx.write(&out);
+    if nav == Nav::Quit {
+        out.extend_from_slice(b"\x1b[0m\x1b[2J");
+        ctx.write(&out);
+    } else {
+        crate::app::retire(&out);
+    }
     Ok(nav)
 }
 

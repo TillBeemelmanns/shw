@@ -396,7 +396,13 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
     };
     let mut out = std::mem::take(&mut st.stale);
     free_images(ctx, &mut doc, &mut out);
-    out.extend_from_slice(b"\x1b[0m\x1b[2J");
+    if nav == Nav::Quit {
+        out.extend_from_slice(b"\x1b[0m\x1b[2J");
+    } else {
+        // stays on screen until the next file has been drawn over it
+        crate::app::retire(&out);
+        out.clear();
+    }
     out.extend_from_slice(MOUSE_TO_APP);
     ctx.write(&out);
     Ok(nav)
@@ -508,6 +514,14 @@ fn draw(
         }
     }
 
+    // Upload pictures before clearing anything, so the screen is not left
+    // empty while their pixels are on the way.
+    for im in &mut doc.images {
+        if im.start < bottom && im.start + im.rows as usize > top {
+            send_image(ctx, &mut out, im);
+        }
+    }
+
     // Clear the text area line by line (never ED 2: some terminals drop image
     // data on a full clear). All lines are cleared before drawing so that
     // double-height text is not erased by the next line's clear.
@@ -594,6 +608,7 @@ fn draw(
         hints.insert(hints.len() - 1, EDIT_HINT);
     }
     out.extend_from_slice(hint_bar(t, ws.rows, ws.cols, &hints).as_bytes());
+    crate::app::replace_previous(ctx, &mut out);
     out.extend_from_slice(b"\x1b[?2026l");
     ctx.write(&out);
 }

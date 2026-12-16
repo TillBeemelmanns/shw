@@ -362,6 +362,8 @@ struct Viewer<'a> {
     /// The whole-picture proxy, kept in the terminal while a regional proxy
     /// is in use, so zooming back out needs no upload.
     spare: Option<Proxy>,
+    /// A frame has been drawn (before that, the previous file is on screen).
+    drawn: bool,
     /// The proxy placement is what is currently on screen.
     on_proxy: bool,
     /// Size and background of the shown sharp frame when it covers the whole
@@ -1056,7 +1058,14 @@ impl<'a> Viewer<'a> {
                 ),
                 self.pic.is_animated(),
             );
+            if !self.drawn {
+                // The previous file's text may still be on screen.
+                let rows = (ah / ch).round().max(1.0) as u32;
+                let erase = crate::app::erase_around(rows, ws.cols as u32, None);
+                out.extend_from_slice(erase.as_bytes());
+            }
         }
+        self.drawn = true;
         if !interruptible {
             self.cache.clear(self.ctx, &mut out);
         }
@@ -1071,6 +1080,7 @@ impl<'a> Viewer<'a> {
         self.cur = 1 - self.cur;
         self.shown = true;
         out.extend_from_slice(self.status(ws).as_bytes());
+        crate::app::replace_previous(self.ctx, &mut out);
         out.extend_from_slice(b"\x1b[?2026l");
         crate::app::trace(format!("render: encoded {} KB", out.len() / 1024));
         let mut evs = Vec::new();
@@ -1162,17 +1172,23 @@ impl<'a> Viewer<'a> {
         s
     }
 
-    fn clear(&mut self) {
+    /// Commands that free every image of this view.
+    fn free(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.drop_all_proxies(&mut out);
         self.cache.clear(self.ctx, &mut out);
         for id in self.ids {
             self.ctx.kitty.delete(&mut out, id);
         }
-        out.extend_from_slice(b"\x1b[0m\x1b[2J");
-        self.ctx.write(&out);
         self.shown = false;
         self.cells = None;
+        out
+    }
+
+    fn clear(&mut self) {
+        let mut out = self.free();
+        out.extend_from_slice(b"\x1b[0m\x1b[2J");
+        self.ctx.write(&out);
     }
 }
 
@@ -1205,6 +1221,7 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
         cache: patches::Cache::default(),
         proxy: None,
         spare: None,
+        drawn: false,
         on_proxy: false,
         shown_full: None,
         cells: None,
@@ -1220,7 +1237,6 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
     };
     let mut ws = ctx.size();
     v.reset(ws);
-    ctx.write(b"\x1b[0m\x1b[2J");
     let mut dirty = true;
     let mut interactive = false;
     // The last events only zoomed or panned.
@@ -1496,7 +1512,11 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
             break n;
         }
     };
-    v.clear();
+    if nav == Nav::Quit {
+        v.clear();
+    } else {
+        crate::app::retire(&v.free());
+    }
     Ok(nav)
 }
 
