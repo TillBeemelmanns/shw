@@ -1,10 +1,10 @@
 //! Shared application context and interactive screen handling.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -237,8 +237,91 @@ pub fn is_quit(ev: &Event) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Switching files without flicker: a view that is left for the next or
+// previous file does not clear the screen. Its last frame stays up while the
+// next file loads, the next view draws over it, and only then are the old
+// images freed.
+
+/// How long after the next view's first frame the previous view's images are
+/// freed when using placeholders: tmux passes graphics commands on at once but
+/// may redraw the new cells a little later.
+const RETIRE_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct Retired {
+    /// Escape sequences that free the images of views that were left.
+    cmds: Vec<u8>,
+    due: Option<Instant>,
+}
+
+thread_local! {
+    static RETIRED: RefCell<Retired> = RefCell::default();
+}
+
+/// Queue the commands that free a left view's images until the next view has
+/// drawn over them.
+pub fn retire(cmds: &[u8]) {
+    RETIRED.with_borrow_mut(|r| {
+        r.cmds.extend_from_slice(cmds);
+        r.due = None;
+    });
+}
+
+/// Call with a view's frame composed in `out`, after the commands that draw
+/// it: frees the previous view's images in the same write (direct
+/// placements) or shortly afterwards (placeholders).
+pub fn replace_previous(ctx: &Ctx, out: &mut Vec<u8>) {
+    RETIRED.with_borrow_mut(|r| {
+        if r.cmds.is_empty() {
+        } else if ctx.kitty.placeholders {
+            r.due.get_or_insert_with(|| Instant::now() + RETIRE_DELAY);
+        } else {
+            out.append(&mut r.cmds);
+        }
+    });
+}
+
+/// Free whatever is still queued (when quitting).
+pub fn flush_retired() {
+    let cmds = RETIRED.with_borrow_mut(|r| std::mem::take(r).cmds);
+    if !cmds.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&cmds);
+        let _ = out.flush();
+    }
+}
+
+/// Escape sequences that erase the top `area_rows` rows of a `cols` wide
+/// screen, except the cells in `keep` (row, column, rows, columns; 0-based).
+pub fn erase_around(area_rows: u32, cols: u32, keep: Option<(u32, u32, u32, u32)>) -> String {
+    let mut s = String::from("\x1b[0m");
+    for r in 0..area_rows {
+        match keep {
+            Some((row, col, rows, w)) if r >= row && r < row + rows => {
+                if col > 0 {
+                    s.push_str(&format!("\x1b[{};1H\x1b[{col}X", r + 1));
+                }
+                if col + w < cols {
+                    s.push_str(&format!("\x1b[{};{}H\x1b[K", r + 1, col + w + 1));
+                }
+            }
+            _ => s.push_str(&format!("\x1b[{};1H\x1b[2K", r + 1)),
+        }
+    }
+    s
+}
+
 /// Read all immediately available events (coalesces mouse-wheel bursts).
-pub fn read_events(timeout: std::time::Duration) -> Result<Vec<Event>> {
+pub fn read_events(mut timeout: Duration) -> Result<Vec<Event>> {
+    if let Some(due) = RETIRED.with_borrow(|r| r.due) {
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            flush_retired();
+        } else {
+            timeout = timeout.min(left);
+        }
+    }
     let mut evs = Vec::new();
     if crossterm::event::poll(timeout)? {
         evs.push(crossterm::event::read()?);

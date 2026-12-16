@@ -21,7 +21,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser};
@@ -570,22 +570,32 @@ fn view(ctx: &Ctx, items: &[Item], i: usize, cache: &mut Prefetch) -> Result<Nav
     let pos = (i, items.len());
     match item.kind {
         Kind::Image => {
-            let ws = ctx.size();
-            ctx.write(
-                ui::status_bar(
-                    &ctx.theme,
-                    ws.rows,
-                    ws.cols,
-                    "IMG",
-                    &format!("loading {}…", item.name),
-                    "",
-                )
-                .as_bytes(),
-            );
+            prefetch(items, i, cache);
             let pic = match cache.remove(&i) {
-                Some(h) => h
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder crashed"))),
+                Some(h) => {
+                    // The previous file stays on screen meanwhile: only say
+                    // so when loading takes noticeably long.
+                    let t0 = Instant::now();
+                    while !h.is_finished() && t0.elapsed() < Duration::from_millis(300) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    if !h.is_finished() {
+                        let ws = ctx.size();
+                        ctx.write(
+                            ui::status_bar(
+                                &ctx.theme,
+                                ws.rows,
+                                ws.cols,
+                                "IMG",
+                                &format!("loading {}…", item.name),
+                                "",
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder crashed")))
+                }
                 None => load_picture(item),
             }?;
             if items.len() > 1 {
@@ -630,6 +640,7 @@ fn run_interactive(ctx: &Ctx, items: &[Item]) -> Result<()> {
         let keep = [(i + 1) % n, (i + n - 1) % n, i];
         cache.retain(|k, _| keep.contains(k));
     }
+    app::flush_retired();
     Ok(())
 }
 
