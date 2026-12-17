@@ -133,7 +133,7 @@ fn place_image(
         im.raster.w
     );
     if ctx.kitty.tmux {
-        out.extend_from_slice(crate::kitty::tmux_wrap(&s).as_bytes());
+        out.extend_from_slice(crate::kitty::tmux_wrap_arrow(&s).as_bytes());
     } else {
         out.extend_from_slice(s.as_bytes());
     }

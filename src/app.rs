@@ -107,6 +107,20 @@ const LEAVE: &str =
     "\x1b[?7h\x1b[?1007l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l";
 
 static SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Inside tmux, graphics ask for the arrow pointer (see `kitty`); the
+/// terminal's text pointer comes back on leaving.
+static ARROW_POINTER: AtomicBool = AtomicBool::new(false);
+
+fn leave_seq() -> String {
+    if ARROW_POINTER.load(Ordering::Relaxed) {
+        format!(
+            "{}{LEAVE}",
+            crate::kitty::tmux_wrap(crate::kitty::TEXT_POINTER)
+        )
+    } else {
+        LEAVE.to_string()
+    }
+}
 
 thread_local! {
     static QUIET_PANICS: Cell<bool> = const { Cell::new(false) };
@@ -120,7 +134,7 @@ pub fn install_panic_hook() {
             return;
         }
         if SCREEN_ACTIVE.load(Ordering::Relaxed) {
-            let _ = std::io::stdout().write_all(LEAVE.as_bytes());
+            let _ = std::io::stdout().write_all(leave_seq().as_bytes());
             let _ = std::io::stdout().flush();
             let _ = crossterm::terminal::disable_raw_mode();
         }
@@ -138,7 +152,9 @@ pub fn quiet_panics<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl Screen {
-    pub fn enter() -> Result<Screen> {
+    /// `tmux`: shw runs inside tmux.
+    pub fn enter(tmux: bool) -> Result<Screen> {
+        ARROW_POINTER.store(tmux, Ordering::Relaxed);
         crossterm::terminal::enable_raw_mode()?;
         SCREEN_ACTIVE.store(true, Ordering::Relaxed);
         let mut out = std::io::stdout().lock();
@@ -152,7 +168,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         SCREEN_ACTIVE.store(false, Ordering::Relaxed);
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(LEAVE.as_bytes());
+        let _ = out.write_all(leave_seq().as_bytes());
         let _ = out.flush();
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -176,7 +192,7 @@ pub fn edit_file(path: &std::path::Path) -> Result<std::process::ExitStatus> {
     let editor = editor();
     {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(LEAVE.as_bytes());
+        let _ = out.write_all(leave_seq().as_bytes());
         let _ = out.flush();
     }
     let _ = crossterm::terminal::disable_raw_mode();

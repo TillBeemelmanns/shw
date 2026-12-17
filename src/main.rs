@@ -241,7 +241,7 @@ fn run() -> Result<()> {
         code::warm(); // overlaps with probing the terminal
     }
     let screen = if interactive {
-        Some(Screen::enter()?)
+        Some(Screen::enter(env.tmux)?)
     } else {
         None
     };

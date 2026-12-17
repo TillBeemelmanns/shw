@@ -169,6 +169,24 @@ pub fn shm_unlink(name: &str) {
     }
 }
 
+/// Bytes of escape sequences sent in one tmux passthrough sequence.
+const TMUX_BATCH: usize = 256 * 1024;
+
+/// OSC 22: show the arrow pointer.
+pub const ARROW_POINTER: &str = "\x1b]22;default\x1b\\";
+/// OSC 22: show the text (I-beam) pointer, the terminal's usual one.
+pub const TEXT_POINTER: &str = "\x1b]22;text\x1b\\";
+
+/// Wrap graphics escape sequences for tmux passthrough, behind a request
+/// for the arrow pointer. tmux turns mouse reporting off and on around every
+/// passthrough sequence, and terminals such as Ghostty switch the pointer
+/// between arrow and I-beam each time; with the arrow requested it stays an
+/// arrow. tmux drops passthrough until it has redrawn a pane, after entering
+/// the alternate screen or a window switch, so it is asked for every time.
+pub fn tmux_wrap_arrow(s: &str) -> String {
+    tmux_wrap(&format!("{ARROW_POINTER}{s}"))
+}
+
 /// Wrap an escape sequence for tmux passthrough (`set -g allow-passthrough on`).
 pub fn tmux_wrap(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 16);
@@ -210,7 +228,7 @@ impl Kitty {
 
     fn push(&self, out: &mut Vec<u8>, esc: &str) {
         if self.tmux {
-            out.extend_from_slice(tmux_wrap(esc).as_bytes());
+            out.extend_from_slice(tmux_wrap_arrow(esc).as_bytes());
         } else {
             out.extend_from_slice(esc.as_bytes());
         }
@@ -276,6 +294,11 @@ impl Kitty {
             self.push(out, &format!("\x1b_G{ctrl};\x1b\\"));
             return;
         }
+        // tmux resets the terminal's modes around every passthrough sequence,
+        // mouse reporting included (the pointer flickers between arrow and
+        // I-beam), so many chunks share one, kept well under tmux's input
+        // buffer limit (1 MiB).
+        let mut batch = String::new();
         let n = data.len().div_ceil(CHUNK);
         for (i, c) in data.chunks(CHUNK).enumerate() {
             let m = if i + 1 < n { 1 } else { 0 };
@@ -286,7 +309,16 @@ impl Kitty {
             };
             // chunks are ASCII base64
             let body = std::str::from_utf8(c).unwrap_or("");
-            self.push(out, &format!("\x1b_G{head};{body}\x1b\\"));
+            let esc = format!("\x1b_G{head};{body}\x1b\\");
+            if !self.tmux {
+                out.extend_from_slice(esc.as_bytes());
+                continue;
+            }
+            batch.push_str(&esc);
+            if batch.len() >= TMUX_BATCH || m == 0 {
+                out.extend_from_slice(tmux_wrap_arrow(&batch).as_bytes());
+                batch.clear();
+            }
         }
     }
 
