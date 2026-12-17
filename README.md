@@ -233,7 +233,10 @@ cell sizes, shw renders the visible crop again.
 shw reuses images whose pixels and cell dimensions are unchanged. Inside tmux, shw also
 keeps nearby strips available for scrolling back.
 
-**Video.** The terminal scales up frames sent at up to 640×360 and 30 fps. Audio defaults to off.
+**Video.** The terminal scales up frames sent at up to 640×360 and 30 fps. shw waits for the
+terminal to confirm that earlier frames have arrived before it sends more, and lowers the
+resolution to fit the connection, so a slow link drops frames instead of queueing them in
+front of your other tmux panes. Audio defaults to off.
 
 ### Using tmux
 

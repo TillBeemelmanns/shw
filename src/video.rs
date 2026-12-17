@@ -20,6 +20,8 @@ use crate::raster::Raster;
 use crate::term::WinSize;
 use crate::ui::{fmt_duration, help_screen, hint_bar, truncate, Rgb, Style};
 
+mod pace;
+
 #[derive(Clone, Debug)]
 pub struct Info {
     pub width: u32,
@@ -625,6 +627,10 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
     // Set until the first frame is drawn: the previous file stays on screen
     // while ffmpeg starts.
     let mut entering = Some(Instant::now());
+    let mut pacer = pace::Pacer::new(remote);
+    let mut out = Vec::new();
+    pacer.probe(&ctx.kitty, &mut out, false, Instant::now());
+    ctx.write(&out);
 
     let nav = loop {
         // ---- follow the audio clock
@@ -641,7 +647,9 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
         }
         // ---- video frames
         let mut frame: Option<Vec<u8>> = None;
-        if !help && (!clock.paused || step) && !pipe.eof {
+        // the link is still busy with earlier frames
+        let held = !pacer.ready(Instant::now());
+        if !help && !held && (!clock.paused || step) && !pipe.eof {
             let now_t = clock.now();
             loop {
                 let due = pipe.start + pipe.frames as f64 / pipe.fps;
@@ -710,12 +718,18 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     ch: 3,
                     data: f,
                 };
+                let scale = pacer.scale();
+                let smaller = (scale < 0.97).then(|| {
+                    let dim = |v: u32| ((v as f64 * scale).round() as u32).max(2);
+                    crate::raster::resize(&raster, dim(pipe.fw), dim(pipe.fh))
+                });
+                let sent = smaller.as_ref().unwrap_or(&raster);
                 let new_id = ids[1 - cur];
                 let k = &ctx.kitty;
                 if k.placeholders {
                     k.transmit_frame(
                         &mut out,
-                        &raster,
+                        sent,
                         &format!("a=T,U=1,i={new_id},c={},r={}", lay.cols, lay.rows),
                         true,
                     );
@@ -734,14 +748,14 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     out.extend_from_slice(
                         format!("\x1b[{};{}H", lay.row + 1, lay.col + 1).as_bytes(),
                     );
-                    let size = if lay.scaled {
+                    let size = if lay.scaled || smaller.is_some() {
                         format!(",c={},r={}", lay.cols, lay.rows)
                     } else {
                         String::new()
                     };
                     k.transmit_frame(
                         &mut out,
-                        &raster,
+                        sent,
                         &format!(
                             "a=T,i={new_id},p=1,X={},Y={},C=1{size},{}",
                             lay.xo,
@@ -751,9 +765,12 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                         true,
                     );
                 }
-                if shown {
+                // With placeholders the previous frame stays until its id is
+                // reused: tmux passes a delete on before it redraws the cells.
+                if shown && !k.placeholders {
                     k.delete(&mut out, ids[cur]);
                 }
+                pacer.probe(k, &mut out, true, Instant::now());
                 cur = 1 - cur;
                 shown = true;
                 if let Some(old) = last_frame.replace(raster.data) {
@@ -791,19 +808,28 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
             need_status = false;
         }
 
+        if !help && (!clock.paused || step) && pacer.retry_due(Instant::now()) {
+            let mut out = Vec::new();
+            pacer.probe(&ctx.kitty, &mut out, false, Instant::now());
+            ctx.write(&out);
+        }
+
         // ---- input
         let timeout = if let Some(t) = pending_restart {
             t.saturating_duration_since(Instant::now())
-        } else if clock.paused || help {
+        } else if help || (clock.paused && !step) {
             Duration::from_millis(500)
-        } else if starved {
+        } else if held {
+            Duration::from_millis(15)
+        } else if starved || clock.paused {
             // the next frame is due but not decoded yet: look again shortly
             Duration::from_millis(4)
         } else {
             let due = pipe.start + pipe.frames as f64 / pipe.fps;
             Duration::from_secs_f64((due - clock.now()).clamp(0.001, 0.25))
         };
-        let evs = read_events(timeout)?;
+        let mut evs = read_events(timeout)?;
+        pacer.filter(&mut evs, Instant::now());
         // The status line clock ticks every second.
         let mut seek_to: Option<f64> = None;
         let mut nav = None;
@@ -1011,6 +1037,8 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
         }
     };
     drop(audio);
+    drop(pipe);
+    pacer.drain();
     let mut out = Vec::new();
     for id in ids {
         ctx.kitty.delete(&mut out, id);
