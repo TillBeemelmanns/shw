@@ -627,7 +627,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
     // Set until the first frame is drawn: the previous file stays on screen
     // while ffmpeg starts.
     let mut entering = Some(Instant::now());
-    let mut pacer = pace::Pacer::new(remote);
+    let mut pacer = pace::Pacer::new(remote, &ctx.kitty);
     let mut out = Vec::new();
     pacer.probe(&ctx.kitty, &mut out, false, Instant::now());
     ctx.write(&out);
