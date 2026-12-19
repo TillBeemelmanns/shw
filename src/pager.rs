@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::app::{doc_mouse, is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS, MOUSE_TO_APP};
 use crate::doc::{render_text, Doc, DocImage, Row};
 use crate::kitty::placeholder_row;
 use crate::term::WinSize;
 use crate::ui::{
-    help_screen, hint_bar, set_theme_override, status_bar, theme_override, write_spans, Theme,
+    help_screen, hint_bar, set_theme_override, status_bar, theme_override, write_spans, Span,
+    Style, Theme,
 };
 
 pub trait Source {
@@ -45,6 +46,8 @@ const HELP: &[(&str, &str)] = &[
         "mouse drag",
         "select text (Shift+drag in tmux; copy with ⌘C / Ctrl+Shift+C)",
     ),
+    ("click a link", "follow it (⌘/Ctrl+click outside tmux)"),
+    ("Backspace", "back to where a link was followed"),
     ("space / b", "page down / up"),
     ("d / u", "half page down / up"),
     ("g / G", "top / bottom"),
@@ -233,6 +236,31 @@ struct State {
     help: bool,
     /// Escape sequences that free the images of a replaced layout.
     stale: Vec<u8>,
+    /// Screen cell (column, row) where the mouse button went down.
+    pressed: Option<(u16, u16)>,
+    /// Positions from which links within the document were followed.
+    back: Vec<(usize, usize)>,
+}
+
+/// Follow a link that was clicked.
+fn follow(ctx: &Ctx, doc: &Doc, st: &mut State, link: &str) {
+    if link.starts_with('#') {
+        match doc.target(link) {
+            Some(row) => {
+                st.back.extend(doc.locate(st.top));
+                st.top = row;
+            }
+            None => st.message = Some(format!("no section {link}")),
+        }
+    } else if ctx.env.ssh {
+        // a browser would open on the remote machine
+        st.message = Some(format!("{link}  (Shift+⌘/Ctrl+click opens it)"));
+    } else {
+        st.message = Some(match crate::app::open_link(link) {
+            Ok(()) => format!("opening {link}"),
+            Err(e) => format!("cannot open {link}: {e}"),
+        });
+    }
 }
 
 pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> {
@@ -255,6 +283,8 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
         message: None,
         help: false,
         stale: Vec::new(),
+        pressed: None,
+        back: Vec::new(),
     };
     let mut dirty = true;
     let nav = loop {
@@ -325,6 +355,20 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
                 Event::Mouse(m) => match m.kind {
                     MouseEventKind::ScrollDown => st.top = (st.top + 1).min(max_top),
                     MouseEventKind::ScrollUp => st.top = st.top.saturating_sub(1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        st.pressed = Some((m.column, m.row));
+                        dirty = was_dirty;
+                    }
+                    MouseEventKind::Up(_) => {
+                        let click = st.pressed.take() == Some((m.column, m.row));
+                        let (row, col) = (m.row as usize, m.column.checked_sub(doc.margin));
+                        let link = col
+                            .filter(|_| click && row < view)
+                            .and_then(|col| doc.link_at(st.top + row, col as usize));
+                        if let Some(link) = link {
+                            follow(ctx, &doc, &mut st, &link);
+                        }
+                    }
                     _ => dirty = was_dirty,
                 },
                 Event::Key(k) => {
@@ -353,6 +397,11 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
                         }
                         KeyCode::Char('b') | KeyCode::PageUp => {
                             st.top = st.top.saturating_sub(view.saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(p) = st.back.pop() {
+                                st.top = doc.row_of(p).min(max_top);
+                            }
                         }
                         KeyCode::Char('g') | KeyCode::Home => st.top = 0,
                         KeyCode::Char('G') | KeyCode::End => st.top = max_top,
@@ -559,6 +608,18 @@ fn draw(
                 let (img, row) = (*img, *row);
                 line.push_str(&format!("\x1b[{};{}H", r + 1, m + 1));
                 write_spans(&mut line, prefix, 1, None, page);
+                if !ctx.kitty.placeholders {
+                    // blank linked cells below the picture, for the terminal
+                    for l in doc.image_links.iter().filter(|l| l.rows.contains(&i)) {
+                        line.push_str(&format!("\x1b[{};{}H", r + 1, m + l.cols.start + 1));
+                        let style = Style {
+                            link: Some(l.link.clone()),
+                            ..Default::default()
+                        };
+                        let cells = Span::new(" ".repeat(l.cols.len()), style);
+                        write_spans(&mut line, &[cells], 1, None, page);
+                    }
+                }
                 out.extend_from_slice(line.as_bytes());
                 let im = &mut doc.images[img];
                 if i == im.start.max(st.top) {

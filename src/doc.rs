@@ -1,6 +1,8 @@
 //! A laid-out document: rows of styled text and image slices. Produced by the
 //! markdown / code renderers and consumed by the pager or inline printer.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,6 +10,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::raster::{Picture, Raster};
 use crate::ui::{spans_width, write_spans, Rgb, Span, Style};
+
+/// The bar left of quotes and alerts.
+pub const QUOTE_BAR: &str = "▌";
+
+/// Whitespace at which text may wrap: not the no-break space, which pads
+/// inline code.
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() && c != '\u{a0}'
+}
 
 pub enum Row {
     Text {
@@ -67,6 +78,17 @@ pub struct Doc {
     /// (source byte offset, row) of block starts, both ascending. They keep
     /// the reading position when the document is laid out again.
     anchors: Vec<(usize, usize)>,
+    /// Rows that links within the document (`#name`) lead to.
+    pub targets: HashMap<String, usize>,
+    /// Linked pictures: text has its links in the spans.
+    pub image_links: Vec<ImageLink>,
+}
+
+/// The cells of a linked picture.
+pub struct ImageLink {
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+    pub link: Arc<str>,
 }
 
 impl Doc {
@@ -104,7 +126,7 @@ impl Doc {
                 spans, fill: None, ..
             }) => spans
                 .iter()
-                .all(|s| s.text.trim().is_empty() || s.text.trim() == "▎" || s.text.trim() == "│"),
+                .all(|s| s.style.bg.is_none() && matches!(s.text.trim(), "" | QUOTE_BAR | "│")),
             _ => false,
         }
     }
@@ -130,6 +152,31 @@ impl Doc {
         let i = self.anchors.partition_point(|a| a.0 < offset);
         let anchor = self.anchors.get(i).or(self.anchors.last());
         anchor.map_or(0, |a| a.1 + delta)
+    }
+
+    /// The link at a cell of the document.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<Arc<str>> {
+        let image = |l: &&ImageLink| l.rows.contains(&row) && l.cols.contains(&col);
+        if let Some(l) = self.image_links.iter().find(image) {
+            return Some(l.link.clone());
+        }
+        let Some(Row::Text { spans, scale, .. }) = self.rows.get(row) else {
+            return None;
+        };
+        let mut end = 0;
+        let span = spans.iter().find(|s| {
+            end += s.width() * *scale as usize;
+            col < end
+        });
+        span?.style.link.clone()
+    }
+
+    /// The row a link within the document (`#name`) leads to.
+    pub fn target(&self, link: &str) -> Option<usize> {
+        let name = percent_decode(link.strip_prefix('#')?);
+        let row = self.targets.get(&name);
+        row.or_else(|| self.targets.get(&name.to_lowercase()))
+            .copied()
     }
 
     /// Add an image with given cell geometry; `prefix` is drawn left of each
@@ -205,6 +252,21 @@ impl Doc {
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).filter(|_| b[i] == b'%');
+        let byte = hex
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(byte.unwrap_or(b[i]));
+        i += if byte.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Render a text row (without cursor positioning).
 pub fn render_text(
     out: &mut String,
@@ -245,7 +307,7 @@ fn tokenize(s: &str) -> Vec<(&str, u8)> {
     for (i, c) in s.char_indices() {
         let k = if c == '\n' {
             2
-        } else if c.is_whitespace() {
+        } else if is_space(c) {
             1
         } else {
             0
@@ -269,7 +331,8 @@ fn tokenize(s: &str) -> Vec<(&str, u8)> {
     out
 }
 
-/// Greedy word wrap over styled spans. `\n` in span text forces a break.
+/// Greedy word wrap over styled spans. `\n` in span text forces a break;
+/// no-break spaces come out as normal ones, so that copied text has none.
 /// A word may run across spans (`**x**y`, `a<sup>2</sup>`): it is never
 /// broken where only the style changes.
 pub fn wrap(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
@@ -356,6 +419,11 @@ pub fn wrap(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
     }
     if !line.is_empty() || lines.is_empty() {
         lines.push(line);
+    }
+    for s in lines.iter_mut().flatten() {
+        if s.text.contains('\u{a0}') {
+            s.text = s.text.replace('\u{a0}', " ");
+        }
     }
     lines
 }

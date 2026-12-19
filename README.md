@@ -35,9 +35,11 @@ shw ~/Pictures         # browse a folder (n / p)
 - **Markdown**, rendered close to the way github.com renders it:
   - large semibold headings like GitHub's (H1 2×, H2 1.5×, H3 1.25×), typeset with a system font and drawn as
     images so they work in every kitty-graphics terminal; plus bold, italic and strikethrough
-  - syntax-highlighted code blocks, tables with alignment and zebra striping, task lists, numbered footnotes,
+  - code blocks highlighted in GitHub's colours, tables with alignment and zebra striping, task lists, numbered footnotes,
     and `> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]` alerts
-  - `:emoji:` shortcodes and clickable links (OSC 8), including bare URLs
+  - `:emoji:` shortcodes and clickable links, including bare URLs and linked images: ⌘-click (Ctrl-click on Linux)
+    opens them through the terminal (OSC 8). Inside tmux with `mouse on` a plain click does, and also follows
+    `#section` links (`Backspace` goes back); over ssh it shows the address instead
   - **inline images** (local files, remote URLs, SVG badges from shields.io; animated GIF, WebP and APNG play), HTML `<img width=…>` and
     `<p align="center">`; images taller than the screen keep their width and scroll with the text
   - **diagrams** in fenced code blocks, as on GitHub, drawn in a few milliseconds without external tools:
@@ -259,6 +261,9 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run -- README.md
 ```
+
+[`tools/md-compare`](tools/md-compare/README.md) compares the Markdown rendering with GitHub's, as a score and as
+side-by-side pictures.
 
 Startup timing: `SHW_TRACE=1 shw README.md` prints how long each phase took (terminal query,
 fonts, images, layout, first frame) after you quit.

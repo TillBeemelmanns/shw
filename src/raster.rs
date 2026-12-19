@@ -280,6 +280,18 @@ const UI_FONT_FILES: &[&str] = &[
     "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
 ];
 
+/// One of these draws inline code in headings.
+const MONO_FONT_FILES: &[&str] = &[
+    "/System/Library/Fonts/Menlo.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+];
+
 /// Small font database for text shw typesets itself, or None if none of the
 /// known fonts exist. Every generic family resolves to its sans-serif font.
 fn ui_fontdb() -> Option<Arc<resvg::usvg::fontdb::Database>> {
@@ -296,6 +308,14 @@ fn ui_fontdb() -> Option<Arc<resvg::usvg::fontdb::Database>> {
         db.set_sans_serif_family(&family);
         db.set_serif_family(&family);
         db.set_monospace_family(&family);
+        if let Some(f) = MONO_FONT_FILES.iter().find(|f| Path::new(f).exists()) {
+            let sans = db.len();
+            let _ = db.load_font_file(f);
+            let mono = db.faces().nth(sans).map(|f| f.families[0].0.clone());
+            if let Some(mono) = mono {
+                db.set_monospace_family(&mono);
+            }
+        }
         crate::app::trace(format!("ui fonts loaded ({} faces)", db.len()));
         Some(Arc::new(db))
     })
@@ -622,6 +642,9 @@ pub fn compose_row(items: &[Arc<Raster>], gap: u32) -> Raster {
 
 /// GitHub's font stack, restricted to families fontdb can resolve.
 const HEADING_FONTS: &str = "'Helvetica Neue', Helvetica, 'Segoe UI', 'Noto Sans', 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif";
+/// The same for code in headings.
+const CODE_FONTS: &str =
+    "Menlo, 'DejaVu Sans Mono', 'Noto Sans Mono', 'Liberation Mono', Consolas, monospace";
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -630,112 +653,209 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Part of a heading in one style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub text: String,
+    pub color: (u8, u8, u8),
+    /// Background of the text (inline code).
+    pub bg: Option<(u8, u8, u8)>,
+    pub mono: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl Run {
+    fn same_style(&self, o: &Run) -> bool {
+        Run {
+            text: String::new(),
+            ..self.clone()
+        } == Run {
+            text: String::new(),
+            ..o.clone()
+        }
+    }
+
+    /// Can a space next to this run be part of it without showing?
+    fn takes_space(&self) -> bool {
+        self.bg.is_none() && !self.underline
+    }
+
+    /// SVG for the run at `x`.
+    fn svg(&self, x: f64, baseline: f64, size: f64) -> String {
+        let (r, g, b) = self.color;
+        format!(
+            r##"<text x="{x:.2}" y="{baseline:.2}" xml:space="preserve" font-family="{}" font-weight="600" font-size="{size:.2}" fill="#{r:02x}{g:02x}{b:02x}"{}{}>{}</text>"##,
+            if self.mono { CODE_FONTS } else { HEADING_FONTS },
+            if self.italic {
+                r#" font-style="italic""#
+            } else {
+                ""
+            },
+            if self.underline {
+                r#" text-decoration="underline""#
+            } else {
+                ""
+            },
+            xml_escape(&self.text)
+        )
+    }
+
+    /// Distance to the start of the text that follows.
+    fn advance(&self, size: f64) -> Option<f64> {
+        // between two letters, as spaces at the ends have no outline
+        let width = |text: String| {
+            let svg = Run {
+                text,
+                underline: false,
+                ..self.clone()
+            }
+            .svg(0.0, size, size);
+            let tree = text_tree(&svg, size.ceil() as u32 * 2, &self.text)?;
+            Some(tree.root().bounding_box()?.right() as f64)
+        };
+        Some(width(format!("x{}x", self.text))? - width("xx".into())?)
+    }
+}
+
+fn text_tree(content: &str, h: u32, text: &str) -> Option<resvg::usvg::Tree> {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="{h}">{content}</svg>"#
+    );
+    parse_svg_with(svg.as_bytes(), None, ui_db_for(text)).ok()
+}
+
 /// Lay out one line of semibold text. Returns the parsed document and the
 /// width of the text in px, or None if no font is available.
-fn text_line(
-    text: &str,
-    size: f64,
-    h: u32,
-    color: (u8, u8, u8),
-) -> Option<(resvg::usvg::Tree, f64)> {
+fn text_line(runs: &[Run], size: f64, h: u32) -> Option<(resvg::usvg::Tree, f64)> {
     // vertically centred on the cap height
     let baseline = h as f64 / 2.0 + size * 0.36;
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="{h}"><text x="0" y="{baseline:.2}" font-family="{HEADING_FONTS}" font-weight="600" font-size="{size:.2}" fill="#{:02x}{:02x}{:02x}">{}</text></svg>"##,
-        color.0,
-        color.1,
-        color.2,
-        xml_escape(text)
-    );
-    let tree = parse_svg_with(svg.as_bytes(), None, ui_db_for(text)).ok()?;
+    let mut svg = String::new();
+    let mut x = 0.0;
+    for (i, run) in runs.iter().enumerate() {
+        let pad = if run.bg.is_some() { size * 0.2 } else { 0.0 };
+        let last = i + 1 == runs.len();
+        // the width of plain text at the end is not needed
+        let w = match last && run.bg.is_none() {
+            true => 0.0,
+            false => run.advance(size)?,
+        };
+        if let Some((r, g, b)) = run.bg {
+            let top = (baseline - size * 0.98).max(0.0);
+            let bottom = (baseline + size * 0.3).min(h as f64);
+            svg.push_str(&format!(
+                r##"<rect x="{x:.2}" y="{top:.2}" width="{:.2}" height="{:.2}" rx="{:.2}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
+                w + 2.0 * pad,
+                bottom - top,
+                size * 0.19
+            ));
+        }
+        svg.push_str(&run.svg(x + pad, baseline, size));
+        x += w + 2.0 * pad;
+    }
+    let tree = text_tree(&svg, h, &line_text(runs))?;
     let bb = tree.root().bounding_box()?;
     (bb.width() > 0.0).then(|| (tree, bb.right() as f64))
 }
 
-/// Typeset `text` as semibold lines at most `max_w` px wide. Each line is an
+fn line_text(runs: &[Run]) -> String {
+    runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+/// The words of `runs`; each may change its style inside.
+fn heading_words(runs: &[Run]) -> Vec<Vec<Run>> {
+    let mut words: Vec<Vec<Run>> = vec![Vec::new()];
+    for run in runs {
+        for (i, part) in run.text.split(char::is_whitespace).enumerate() {
+            if i > 0 {
+                words.push(Vec::new());
+            }
+            if !part.is_empty() {
+                let part = Run {
+                    text: part.to_string(),
+                    ..run.clone()
+                };
+                words.last_mut().expect("never empty").push(part);
+            }
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Add a word to a line, with a space in between.
+fn push_word(line: &mut Vec<Run>, word: &[Run]) {
+    let mut word = word.to_vec();
+    if let (Some(last), Some(first)) = (line.last_mut(), word.first_mut()) {
+        if last.same_style(first) || last.takes_space() {
+            last.text.push(' ');
+        } else if first.takes_space() {
+            first.text.insert(0, ' ');
+        } else {
+            let space = Run {
+                text: " ".into(),
+                bg: None,
+                mono: false,
+                underline: false,
+                ..last.clone()
+            };
+            line.push(space);
+        }
+    }
+    for run in word {
+        match line.last_mut() {
+            Some(last) if last.same_style(&run) => last.text.push_str(&run.text),
+            _ => line.push(run),
+        }
+    }
+}
+
+/// Typeset `runs` as semibold lines at most `max_w` px wide. Each line is an
 /// RGBA raster exactly `h` px tall, returned with the text it shows.
-/// None if no font is available.
-pub fn typeset(
-    text: &str,
-    size: f64,
-    h: u32,
-    max_w: f64,
-    color: (u8, u8, u8),
-) -> Option<Vec<(Raster, String)>> {
+/// None if there is no text or no font is available.
+pub fn typeset(runs: &[Run], size: f64, h: u32, max_w: f64) -> Option<Vec<(Raster, String)>> {
     let draw = |(tree, w): (resvg::usvg::Tree, f64)| {
         let w = w.ceil() + 2.0;
         render_svg(&tree, (0.0, 0.0, w, h as f64), w as u32, h)
     };
+    let words = heading_words(runs);
+    let join = |words: &[Vec<Run>]| {
+        let mut line = Vec::new();
+        words.iter().for_each(|w| push_word(&mut line, w));
+        line
+    };
     // Almost every heading fits on one line: lay it out once and draw that.
-    let whole = text_line(text, size, h, color)?;
+    let line = join(&words);
+    let whole = text_line(&line, size, h)?;
     if whole.1 <= max_w {
-        return Some(vec![(draw(whole), text.to_string())]);
+        return Some(vec![(draw(whole), line_text(&line))]);
     }
     // Otherwise wrap greedily, measuring each word once.
-    let width = |t: &str| text_line(t, size, h, color).map(|l| l.1);
-    let space = (width("x x")? - 2.0 * width("x")?).max(0.0);
-    let mut lines: Vec<String> = Vec::new();
-    let (mut cur, mut cur_w) = (String::new(), 0.0);
-    for word in text.split(' ') {
-        let w = width(word)?;
-        if !cur.is_empty() && cur_w + space + w > max_w {
-            lines.push(std::mem::take(&mut cur));
-        }
-        if cur.is_empty() {
-            cur_w = w;
-        } else {
-            cur.push(' ');
-            cur_w += space + w;
-        }
-        cur.push_str(word);
+    let space = Run {
+        text: " ".into(),
+        mono: false,
+        ..words[0][0].clone()
     }
-    lines.push(cur);
+    .advance(size)?;
+    let mut lines = Vec::new();
+    let (mut start, mut cur_w) = (0, 0.0);
+    for (i, word) in words.iter().enumerate() {
+        let w = text_line(word, size, h)?.1;
+        if i > start && cur_w + space + w > max_w {
+            lines.push(join(&words[start..i]));
+            start = i;
+        }
+        cur_w = if i == start { w } else { cur_w + space + w };
+    }
+    lines.push(join(&words[start..]));
     lines
         .into_iter()
-        .map(|l| Some((draw(text_line(&l, size, h, color)?), l)))
+        .map(|l| Some((draw(text_line(&l, size, h)?), line_text(&l))))
         .collect()
 }
 
-/// GitHub-style task list checkbox drawn into a `w` x `h` (2 x 1 cells) raster.
-pub fn checkbox(
-    checked: bool,
-    w: u32,
-    h: u32,
-    accent: (u8, u8, u8),
-    border: (u8, u8, u8),
-) -> Raster {
-    let body = h as f64 / 1.22;
-    let size = (body * 0.82).round().max(6.0);
-    let x = (w as f64 * 0.08).round();
-    let y = ((h as f64 - size) / 2.0).round();
-    let r = (size * 0.2).max(1.5);
-    let stroke = (size / 11.0).max(1.0);
-    let hex = |c: (u8, u8, u8)| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
-    let shape = if checked {
-        // tick inside a filled box
-        let (x0, y0, s) = (x, y, size);
-        format!(
-            r#"<rect x="{x0}" y="{y0}" width="{s}" height="{s}" rx="{r}" fill="{a}"/><path d="M {} {} L {} {} L {} {}" fill="none" stroke="white" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
-            x0 + s * 0.24,
-            y0 + s * 0.52,
-            x0 + s * 0.43,
-            y0 + s * 0.70,
-            x0 + s * 0.77,
-            y0 + s * 0.32,
-            s * 0.13,
-            a = hex(accent)
-        )
-    } else {
-        let half = stroke / 2.0;
-        format!(
-            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{r}" fill="none" stroke="{}" stroke-width="{stroke}"/>"#,
-            x + half,
-            y + half,
-            size - stroke,
-            size - stroke,
-            hex(border)
-        )
-    };
+/// Draw `shape` (SVG elements) into a `w` x `h` raster.
+fn draw_shape(shape: &str, w: u32, h: u32) -> Raster {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">{shape}</svg>"#
     );
@@ -748,6 +868,59 @@ pub fn checkbox(
             data: vec![0; (w * h * 4) as usize],
         },
     }
+}
+
+/// A 16 x 16 icon path at the left of a `w` x `h` raster, as large as text.
+pub fn icon(path: &str, w: u32, h: u32, color: (u8, u8, u8)) -> Raster {
+    let size = (h as f64 / 1.22).min(w as f64);
+    let (y, scale) = ((h as f64 - size) / 2.0, size / 16.0);
+    let (r, g, b) = color;
+    draw_shape(
+        &format!(
+            r##"<path transform="translate(0 {y:.2}) scale({scale:.4})" fill="#{r:02x}{g:02x}{b:02x}" d="{path}"/>"##
+        ),
+        w,
+        h,
+    )
+}
+
+/// GitHub-style task list checkbox drawn into a `w` x `h` (2 x 1 cells) raster:
+/// a box in `color`, filled with a `tick` if it is checked.
+pub fn checkbox(checked: bool, w: u32, h: u32, color: (u8, u8, u8), tick: (u8, u8, u8)) -> Raster {
+    let body = h as f64 / 1.22;
+    let size = (body * 0.82).round().max(6.0);
+    let x = (w as f64 * 0.08).round();
+    let y = ((h as f64 - size) / 2.0).round();
+    let r = (size * 0.2).max(1.5);
+    let stroke = (size / 11.0).max(1.0);
+    let hex = |c: (u8, u8, u8)| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+    let shape = if checked {
+        // tick inside a filled box
+        let (x0, y0, s) = (x, y, size);
+        format!(
+            r#"<rect x="{x0}" y="{y0}" width="{s}" height="{s}" rx="{r}" fill="{a}"/><path d="M {} {} L {} {} L {} {}" fill="none" stroke="{t}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            x0 + s * 0.24,
+            y0 + s * 0.52,
+            x0 + s * 0.43,
+            y0 + s * 0.70,
+            x0 + s * 0.77,
+            y0 + s * 0.32,
+            s * 0.13,
+            a = hex(color),
+            t = hex(tick)
+        )
+    } else {
+        let half = stroke / 2.0;
+        format!(
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{r}" fill="none" stroke="{}" stroke-width="{stroke}"/>"#,
+            x + half,
+            y + half,
+            size - stroke,
+            size - stroke,
+            hex(color)
+        )
+    };
+    draw_shape(&shape, w, h)
 }
 
 /// Index the system fonts in the background, for SVG images with text.
@@ -783,6 +956,43 @@ mod tests {
         assert!(!ui_fonts_cover("路线图"));
         assert!(svg_has_text(b"<svg><text>a</text></svg>"));
         assert!(!svg_has_text(b"<svg><rect/></svg>"));
+    }
+
+    #[test]
+    fn typeset_styled_runs() {
+        let run = |text: &str, bg| Run {
+            text: text.into(),
+            color: (255, 255, 255),
+            bg,
+            mono: bg.is_some(),
+            italic: false,
+            underline: false,
+        };
+        let code = Some((255, 0, 0));
+        let runs = [
+            run("Use  the ", None),
+            run("shw -i", code),
+            run(", now", None),
+        ];
+        let Some(lines) = typeset(&runs, 30.0, 60, 2000.0) else {
+            return; // no fonts on this machine
+        };
+        assert_eq!(lines.len(), 1);
+        let (raster, text) = &lines[0];
+        assert_eq!(text, "Use the shw -i, now");
+        // the code has its background, the text before it does not
+        let red = |x: u32| {
+            let i = ((30 * raster.w + x) * 4) as usize;
+            raster.data[i] > 200 && raster.data[i + 1] < 50 && raster.data[i + 3] > 200
+        };
+        assert!(!red(2) && (0..raster.w).any(red) && !red(raster.w - 2));
+        // wrapped between words, also inside the code
+        let lines = typeset(&runs, 30.0, 60, 140.0).unwrap();
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|(r, _)| r.h == 60));
+        let text: Vec<_> = lines.into_iter().map(|l| l.1).collect();
+        assert_eq!(text.join(" "), "Use the shw -i, now");
+        assert!(typeset(&[run("  ", None)], 30.0, 60, 140.0).is_none());
     }
 
     #[test]

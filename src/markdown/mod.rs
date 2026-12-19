@@ -18,9 +18,9 @@ use pulldown_cmark::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::code;
-use crate::doc::{hard_wrap, wrap, Doc, Row};
+use crate::doc::{hard_wrap, is_space, wrap, Doc, ImageLink, Row, QUOTE_BAR};
 use crate::fetch;
-use crate::raster::{compose_row, Picture, Raster};
+use crate::raster::{compose_row, Picture, Raster, Run};
 use crate::ui::{spans_width, Rgb, Span, Style, Theme};
 use assets::{diagram_key, Assets, Job};
 use html::Token;
@@ -243,13 +243,17 @@ const SAFE_LINK_EXT: &[&str] = &[
     "svg", "bmp", "pdf",
 ];
 
-/// Target for a clickable (OSC 8) link, or None if it should not be clickable.
+/// Target for a clickable link, or None if it should not be clickable.
+/// `#name` leads to a place in the document, anything else is an OSC 8 link.
 /// Only http(s) and mailto URLs and harmless local file types are allowed;
 /// other schemes (`javascript:`, custom app schemes, `file:` to scripts) are dropped.
 fn link_target(base: &Base, url: &str) -> Option<Arc<str>> {
     let url = url.trim();
-    if url.starts_with('#') || url.is_empty() || url.chars().any(char::is_control) {
+    if url.is_empty() || url.chars().any(char::is_control) {
         return None;
+    }
+    if url.starts_with('#') {
+        return (url.len() > 1).then(|| url.into());
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
@@ -423,10 +427,60 @@ enum Inline {
 }
 
 enum Block {
-    Quote { color: Rgb },
-    List { next: Option<u64>, depth: usize },
-    Item { marker: Option<Span>, indent: usize },
+    Quote {
+        color: Rgb,
+    },
+    List {
+        next: Option<u64>,
+        depth: usize,
+        /// Its items are paragraphs, set apart by blank lines.
+        loose: bool,
+    },
+    Item {
+        marker: Option<Span>,
+        indent: usize,
+    },
 }
+
+/// Indent of list items: 2 em, as on GitHub.
+const ITEM_INDENT: usize = 4;
+/// Markers of task list items (the box is drawn as a picture if possible).
+const TASK_OPEN: &str = "  ☐ ";
+const TASK_DONE: &str = "  ☑ ";
+
+/// What sets one kind of alert apart.
+struct Alert {
+    color: Rgb,
+    bar: Rgb,
+    title: &'static str,
+    /// Title icon where pictures cannot be shown.
+    symbol: &'static str,
+    /// Title icon (Octicons, MIT license).
+    icon: &'static str,
+}
+
+fn alert(kind: BlockQuoteKind, t: &Theme) -> Alert {
+    let (i, color, title, symbol, icon) = match kind {
+        BlockQuoteKind::Note => (0, t.note, "Note", "ⓘ ", OCTICON_INFO),
+        BlockQuoteKind::Tip => (1, t.tip, "Tip", "💡", OCTICON_LIGHT_BULB),
+        BlockQuoteKind::Important => (2, t.important, "Important", "📢", OCTICON_REPORT),
+        BlockQuoteKind::Warning => (3, t.warning, "Warning", "⚠ ", OCTICON_ALERT),
+        BlockQuoteKind::Caution => (4, t.caution, "Caution", "⛔", OCTICON_STOP),
+    };
+    Alert {
+        color,
+        bar: t.alert_bars[i],
+        title,
+        symbol,
+        icon,
+    }
+}
+
+const OCTICON_INFO: &str = "M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z";
+const OCTICON_LIGHT_BULB: &str = "M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z";
+const OCTICON_REPORT: &str = "M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z";
+const OCTICON_ALERT: &str = "M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z";
+const OCTICON_STOP: &str = "M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z";
 
 /// A table cell: text, and pictures shown in a row above or below it.
 #[derive(Default)]
@@ -461,15 +515,15 @@ struct Renderer<'a> {
     html_styles: Vec<String>,
     links: Vec<Option<Arc<str>>>,
     heading: Option<u8>,
+    /// Source text of the open heading, which names its link target.
+    heading_text: String,
     code: Option<(String, String)>,
     table: Option<Table>,
     image: Option<ImgRef>,
     in_code_span: bool,
     center: Vec<bool>,
-    /// Suppress the next block gap (directly after an alert title).
-    no_gap: bool,
-    /// Task list checkboxes to draw as icons: (row, column, checked).
-    checkboxes: Vec<(usize, u32, bool)>,
+    /// Task list checkboxes and alert icons to draw: (row, column, icon).
+    icons: Vec<(usize, u32, Icon)>,
     /// Open HTML `<dd>` elements (each one is an indented block).
     html_dd: usize,
     /// Open HTML `<ul>`/`<ol>` elements: the block depth each started at.
@@ -487,6 +541,13 @@ struct Renderer<'a> {
     media: Option<String>,
     /// Inside `<picture>`: the `<source>` chosen for the theme, if any.
     picture: Option<Option<String>>,
+}
+
+/// A picture two cells wide in a line of text.
+#[derive(Clone, Copy)]
+enum Icon {
+    Checkbox { checked: bool },
+    Octicon { path: &'static str, color: Rgb },
 }
 
 struct HtmlTable {
@@ -532,13 +593,13 @@ impl<'a> Renderer<'a> {
             html_styles: Vec::new(),
             links: Vec::new(),
             heading: None,
+            heading_text: String::new(),
             code: None,
             table: None,
             image: None,
             in_code_span: false,
             center: Vec::new(),
-            no_gap: false,
-            checkboxes: Vec::new(),
+            icons: Vec::new(),
             html_dd: 0,
             html_lists: Vec::new(),
             html_pre: false,
@@ -580,17 +641,19 @@ impl<'a> Renderer<'a> {
         let mut out = Vec::new();
         for b in self.blocks.iter_mut() {
             match b {
-                Block::Quote { color } => out.push(Span::new("▎ ", Style::fg(*color))),
+                Block::Quote { color } => {
+                    out.push(Span::new(format!("{QUOTE_BAR} "), Style::fg(*color)))
+                }
                 Block::Item { marker, indent } => {
                     if consume {
                         if let Some(mut m) = marker.take() {
                             let pad = indent.saturating_sub(m.width());
-                            if self.o.graphics && (m.text == "☐ " || m.text == "☑ ") {
-                                let col =
-                                    out.iter().map(|s: &Span| s.width()).sum::<usize>() as u32;
-                                self.checkboxes
-                                    .push((self.doc.rows.len(), col, m.text == "☑ "));
-                                m.text = "  ".into();
+                            if self.o.graphics && (m.text == TASK_OPEN || m.text == TASK_DONE) {
+                                let checked = m.text == TASK_DONE;
+                                let col = spans_width(&out) as u32 + 1;
+                                let icon = Icon::Checkbox { checked };
+                                self.icons.push((self.doc.rows.len(), col, icon));
+                                m.text = " ".repeat(ITEM_INDENT);
                             }
                             out.push(m);
                             if pad > 0 {
@@ -636,14 +699,35 @@ impl<'a> Renderer<'a> {
         if self.table.is_some() {
             return;
         }
-        if std::mem::take(&mut self.no_gap) {
-            return;
-        }
         if self.at_item_start() || self.doc.rows.is_empty() || self.doc.last_is_blank() {
             return;
         }
         let p = self.prefix(false);
         self.doc.blank(p);
+    }
+
+    /// The gap before a paragraph, which makes the list it starts an item of
+    /// a loose one: its items are set apart like paragraphs.
+    fn paragraph_gap(&mut self) {
+        if self.table.is_none() && self.at_item_start() {
+            let list = self.blocks.iter_mut().rev().nth(1);
+            if let Some(Block::List { loose, .. }) = list {
+                // not before the first item: the list itself has a gap
+                if std::mem::replace(loose, true) && !self.doc.last_is_blank() {
+                    let p = self.prefix(false);
+                    self.doc.blank(p);
+                }
+            }
+        }
+        self.block_gap();
+    }
+
+    /// Inline code: padded with no-break spaces, which keep its background
+    /// when the text around it wraps.
+    fn push_code(&mut self, code: &str) {
+        self.in_code_span = true;
+        self.push_text(&format!("\u{a0}{code}\u{a0}"));
+        self.in_code_span = false;
     }
 
     fn push_text(&mut self, text: &str) {
@@ -654,6 +738,9 @@ impl<'a> Renderer<'a> {
         if let Some((_, buf)) = &mut self.code {
             buf.push_str(text);
             return;
+        }
+        if self.heading.is_some() {
+            self.heading_text.push_str(text);
         }
         let st = self.style();
         if self.in_code_span {
@@ -666,6 +753,7 @@ impl<'a> Renderer<'a> {
             let mut st = st.clone();
             if let Some(target) = url.and_then(|u| link_target(self.base, &u)) {
                 st.fg = Some(self.t.link);
+                st.underline = true;
                 st.link = Some(target);
             }
             self.inline.push(Inline::Text(Span::new(emojify(part), st)));
@@ -682,9 +770,7 @@ impl<'a> Renderer<'a> {
                 self.push_style(|s| {
                     s.bg = Some(bg);
                 });
-                self.in_code_span = true;
-                self.push_text(&format!(" {c} "));
-                self.in_code_span = false;
+                self.push_code(&c);
                 self.pop_style();
             }
             Event::InlineMath(m) => {
@@ -710,7 +796,10 @@ impl<'a> Renderer<'a> {
             Event::FootnoteReference(label) => {
                 let link = self.t.link;
                 let n = self.footnotes.get(&*label).copied().unwrap_or(0);
-                self.push_style(|s| s.fg = Some(link));
+                self.push_style(|s| {
+                    s.fg = Some(link);
+                    s.link = Some(format!("#fn-{n}").into());
+                });
                 self.in_code_span = true; // literal text
                 self.push_text(&superscript(n));
                 self.in_code_span = false;
@@ -723,22 +812,18 @@ impl<'a> Renderer<'a> {
                 self.block_gap();
                 let mut p = self.prefix(true);
                 p.push(Span::new(
-                    "─".repeat(self.content_width()),
+                    "━".repeat(self.content_width()),
                     Style::fg(self.t.border),
                 ));
                 self.doc.text(p);
             }
             Event::TaskListMarker(done) => {
-                let (txt, color) = if done {
-                    ("☑ ", self.t.tip)
-                } else {
-                    ("☐ ", self.t.muted)
-                };
+                let txt = if done { TASK_DONE } else { TASK_OPEN };
                 if let Some(Block::Item { marker, .. }) = self.blocks.last_mut() {
                     *marker = Some(Span::new(
                         txt,
                         Style {
-                            fg: Some(color),
+                            fg: Some(self.t.muted),
                             bold: true,
                             ..Default::default()
                         },
@@ -787,7 +872,7 @@ impl<'a> Renderer<'a> {
         match tag {
             Tag::Paragraph => {
                 self.flush_inline();
-                self.block_gap();
+                self.paragraph_gap();
             }
             Tag::Heading { level, .. } => {
                 self.flush_inline();
@@ -797,34 +882,33 @@ impl<'a> Renderer<'a> {
             Tag::BlockQuote(kind) => {
                 self.flush_inline();
                 self.block_gap();
-                let (color, title) = match kind {
-                    None => (self.t.border, None),
-                    Some(BlockQuoteKind::Note) => (self.t.note, Some("ⓘ  Note")),
-                    Some(BlockQuoteKind::Tip) => (self.t.tip, Some("💡 Tip")),
-                    Some(BlockQuoteKind::Important) => (self.t.important, Some("📢 Important")),
-                    Some(BlockQuoteKind::Warning) => (self.t.warning, Some("⚠  Warning")),
-                    Some(BlockQuoteKind::Caution) => (self.t.caution, Some("⛔ Caution")),
-                };
-                self.blocks.push(Block::Quote { color });
-                if kind.is_none() {
-                    let muted = self.t.muted;
+                let Some(kind) = kind else {
+                    let (color, muted) = (self.t.border, self.t.muted);
+                    self.blocks.push(Block::Quote { color });
                     self.push_style(|s| s.fg = Some(muted));
-                } else {
-                    self.push_style(|_| {});
+                    return;
+                };
+                let a = alert(kind, self.t);
+                self.blocks.push(Block::Quote { color: a.bar });
+                self.push_style(|_| {});
+                let mut p = self.prefix(true);
+                let mut symbol = a.symbol;
+                if self.o.graphics {
+                    let (path, color) = (a.icon, a.color);
+                    let icon = Icon::Octicon { path, color };
+                    let col = spans_width(&p) as u32;
+                    self.icons.push((self.doc.rows.len(), col, icon));
+                    symbol = "  ";
                 }
-                if let Some(title) = title {
-                    let mut p = self.prefix(true);
-                    p.push(Span::new(
-                        title,
-                        Style {
-                            fg: Some(color),
-                            bold: true,
-                            ..Default::default()
-                        },
-                    ));
-                    self.doc.text(p);
-                    self.no_gap = true;
-                }
+                p.push(Span::new(
+                    format!("{symbol} {}", a.title),
+                    Style {
+                        fg: Some(a.color),
+                        bold: true,
+                        ..Default::default()
+                    },
+                ));
+                self.doc.text(p);
             }
             Tag::CodeBlock(kind) => {
                 self.flush_inline();
@@ -838,8 +922,13 @@ impl<'a> Renderer<'a> {
             Tag::HtmlBlock => {}
             Tag::List(start) => {
                 self.flush_inline();
-                let nested = self.blocks.iter().any(|b| matches!(b, Block::Item { .. }));
-                if !nested {
+                let outer = self.blocks.iter().rev().find_map(|b| match b {
+                    Block::List { loose, .. } => Some(*loose),
+                    _ => None,
+                });
+                // a list in an item of a tight list follows without a gap
+                let in_item = matches!(self.blocks.last(), Some(Block::Item { .. }));
+                if !in_item || outer != Some(false) {
                     self.block_gap();
                 }
                 let depth = self
@@ -847,22 +936,30 @@ impl<'a> Renderer<'a> {
                     .iter()
                     .filter(|b| matches!(b, Block::List { .. }))
                     .count();
-                self.blocks.push(Block::List { next: start, depth });
+                self.blocks.push(Block::List {
+                    next: start,
+                    depth,
+                    loose: false,
+                });
             }
             Tag::Item => {
                 self.flush_inline();
                 let (marker, indent) = match self.blocks.last_mut() {
-                    Some(Block::List { next: Some(n), .. }) => {
-                        let m = format!("{n}. ");
+                    Some(Block::List {
+                        next: Some(n),
+                        depth,
+                        ..
+                    }) => {
+                        let m = format!("{:>3} ", format!("{}.", ordinal(*n, *depth)));
                         *n += 1;
-                        let w = m.width().max(3);
+                        let w = m.width();
                         (Span::plain(m), w)
                     }
                     Some(Block::List { depth, .. }) => {
-                        let b = ["• ", "◦ ", "▪ "][*depth % 3];
-                        (Span::new(b, Style::fg(self.t.muted)), 2)
+                        let bullet = ["•", "◦", "▪"][(*depth).min(2)];
+                        (Span::plain(format!("  {bullet} ")), ITEM_INDENT)
                     }
-                    _ => (Span::plain("• "), 2),
+                    _ => (Span::plain("  • "), ITEM_INDENT),
                 };
                 self.blocks.push(Block::Item {
                     marker: Some(marker),
@@ -872,7 +969,11 @@ impl<'a> Renderer<'a> {
             Tag::FootnoteDefinition(label) => {
                 self.flush_inline();
                 self.block_gap();
-                let m = format!("{}. ", self.footnotes.get(&*label).copied().unwrap_or(0));
+                let n = self.footnotes.get(&*label).copied().unwrap_or(0);
+                self.doc
+                    .targets
+                    .insert(format!("fn-{n}"), self.doc.rows.len());
+                let m = format!("{:>3} ", format!("{n}."));
                 let w = m.width();
                 self.blocks.push(Block::Item {
                     marker: Some(Span::new(m, Style::fg(self.t.muted))),
@@ -906,6 +1007,7 @@ impl<'a> Renderer<'a> {
                 let t2 = target.clone();
                 self.push_style(|s| {
                     s.fg = Some(link);
+                    s.underline = true;
                     s.link = t2;
                 });
                 self.links.push(target);
@@ -1051,14 +1153,22 @@ impl<'a> Renderer<'a> {
         }
         // HTML cells carry the whitespace around their tags
         if trim {
-            while cell.text.last().is_some_and(|s| s.text.trim().is_empty()) {
+            while cell
+                .text
+                .last()
+                .is_some_and(|s| s.text.chars().all(is_space))
+            {
                 cell.text.pop();
             }
-            while cell.text.first().is_some_and(|s| s.text.trim().is_empty()) {
+            while cell
+                .text
+                .first()
+                .is_some_and(|s| s.text.chars().all(is_space))
+            {
                 cell.text.remove(0);
             }
             if let Some(l) = cell.text.last_mut() {
-                l.text = l.text.trim_end().to_string();
+                l.text = l.text.trim_end_matches(is_space).to_string();
             }
         }
         if let Some(t) = &mut self.table {
@@ -1277,6 +1387,7 @@ impl<'a> Renderer<'a> {
 
     fn begin_heading(&mut self, level: u8) {
         self.heading = Some(level);
+        self.heading_text.clear();
         let muted = self.t.muted;
         self.push_style(|s| {
             s.bold = true;
@@ -1295,6 +1406,16 @@ impl<'a> Renderer<'a> {
             self.pop_style();
             return;
         }
+        // numbered if the name is taken
+        let name = slug(&self.heading_text);
+        let row = self.doc.rows.len();
+        let mut unique = name.clone();
+        let mut n = 0;
+        while self.doc.targets.contains_key(&unique) {
+            n += 1;
+            unique = format!("{name}-{n}");
+        }
+        self.doc.targets.insert(unique, row);
         let items = std::mem::take(&mut self.inline);
         self.pop_style();
         let mut spans = Vec::new();
@@ -1305,10 +1426,14 @@ impl<'a> Renderer<'a> {
                 Inline::Img(r) => imgs.push(r),
             }
         }
-        if !imgs.is_empty() {
+        let has_imgs = !imgs.is_empty();
+        if has_imgs {
             self.emit_images(imgs);
         }
         if spans.iter().all(|s| s.text.trim().is_empty()) {
+            if has_imgs && level <= 2 {
+                self.heading_rule("─");
+            }
             return;
         }
         if level <= 3 && self.o.graphics && self.heading_image(&spans, level) {
@@ -1335,36 +1460,46 @@ impl<'a> Renderer<'a> {
             }
         }
         if level <= 2 {
-            let mut p = self.prefix(false);
-            let ch = if level == 1 { "━" } else { "─" };
-            p.push(Span::new(ch.repeat(cw), Style::fg(self.t.border)));
-            self.doc.text(p);
+            self.heading_rule(if level == 1 { "━" } else { "─" });
         }
+    }
+
+    fn heading_rule(&mut self, line: &str) {
+        let mut p = self.prefix(false);
+        let line = line.repeat(self.content_width());
+        p.push(Span::new(line, Style::fg(self.t.border)));
+        self.doc.text(p);
     }
 
     /// GitHub-style large heading typeset with a real font and shown as an
     /// image (works in every kitty-graphics terminal, unlike text sizing).
     fn heading_image(&mut self, spans: &[Span], level: u8) -> bool {
-        let text: String = spans.iter().map(|s| s.text.as_str()).collect::<String>();
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
-            return false;
-        }
         let (cw_px, ch_px) = self.o.cell;
         // terminal body text is roughly cell height / 1.22; GitHub: h1 2em, h2 1.5em, h3 1.25em
         let body = ch_px / 1.22;
         let size = body * [2.0, 1.5, 1.25][(level - 1) as usize];
-        let rows = ((size * 1.32) / ch_px).ceil().max(1.0) as u32;
+        let rows = ((size * 1.18) / ch_px).ceil().max(1.0) as u32;
         let h = (rows as f64 * ch_px).round() as u32;
         let cw = self.content_width();
         let avail = cw as f64 * cw_px - 2.0;
 
-        let color = (self.o.fg.0, self.o.fg.1, self.o.fg.2);
-        let key = format!("{level} {cw} {text}");
+        let code_bg = Some(self.t.inline_code_bg);
+        let runs: Vec<Run> = spans
+            .iter()
+            .map(|s| Run {
+                text: s.text.clone(),
+                color: rgb(s.style.fg.unwrap_or(self.o.fg)),
+                bg: s.style.bg.map(rgb),
+                mono: s.style.bg == code_bg,
+                italic: s.style.italic,
+                underline: s.style.underline,
+            })
+            .collect();
+        let key = format!("{level} {cw} {runs:?}");
         let lines = match self.assets.headings.get(&key) {
             Some(lines) => lines.clone(),
             None => {
-                let lines = crate::raster::typeset(&text, size, h, avail, color).map(|lines| {
+                let lines = crate::raster::typeset(&runs, size, h, avail).map(|lines| {
                     Arc::new(lines.into_iter().map(|(r, t)| (Arc::new(r), t)).collect())
                 });
                 self.assets.headings.insert(key, lines.clone());
@@ -1381,25 +1516,30 @@ impl<'a> Renderer<'a> {
             self.place(raster.clone(), cols, rows, alt.clone());
         }
         if level <= 2 {
-            let mut p = self.prefix(false);
-            p.push(Span::new("─".repeat(cw), Style::fg(self.t.border)));
-            self.doc.text(p);
+            self.heading_rule("─");
         }
         true
     }
 
+    /// Where an image `cols` cells wide starts.
+    fn image_col(&self, cols: u32) -> u32 {
+        let cw = self.content_width() as u32;
+        let free = if self.centered() {
+            cw.saturating_sub(cols)
+        } else {
+            0
+        };
+        self.prefix_width() as u32 + free / 2
+    }
+
     /// Put an image on its own rows, centred if the context asks for it.
     fn place(&mut self, raster: Arc<Raster>, cols: u32, rows: u32, alt: String) {
-        let cw = self.content_width() as u32;
-        let mut col = self.prefix_width() as u32;
-        if self.centered() && cols < cw {
-            col += (cw - cols) / 2;
-        }
+        let col = self.image_col(cols);
         // keep quote bars, drop list markers for image rows
         let prefix = self.prefix(true);
         let prefix = prefix
             .into_iter()
-            .filter(|s| s.text.contains('▎'))
+            .filter(|s| s.text.contains(QUOTE_BAR))
             .collect();
         self.doc.image(raster, col, cols, rows, prefix, alt);
     }
@@ -1518,6 +1658,7 @@ impl<'a> Renderer<'a> {
         let avail_px = cw as f64 * cw_px;
         let mut fallback: Vec<Span> = Vec::new();
         let mut group: Vec<Arc<Raster>> = Vec::new();
+        let mut links: Vec<Option<Arc<str>>> = Vec::new();
         // the picture of a group that holds a single animated one
         let mut anim: Option<Arc<Picture>> = None;
         let gap = (cw_px / 2.0).round() as u32;
@@ -1538,6 +1679,8 @@ impl<'a> Renderer<'a> {
             let (w, h) = self.img_size(&pic, &r, avail_px, self.o.max_img_h * screens);
             let raster = self.scaled(key, &pic, w, h);
             if !group.is_empty() && (group_w + gap + raster.w) as f64 > avail_px {
+                let at = self.doc.rows.len();
+                self.link_group(at, &group, std::mem::take(&mut links), gap);
                 self.place_group(std::mem::take(&mut group), anim.take(), gap, ch_px, cw_px);
                 group_w = 0;
             }
@@ -1549,13 +1692,43 @@ impl<'a> Renderer<'a> {
                 gap + raster.w
             };
             group.push(raster);
+            links.push(r.link);
         }
         if !group.is_empty() {
+            self.link_group(self.doc.rows.len(), &group, links, gap);
             let anim = anim.filter(|_| group.len() == 1);
             self.place_group(group, anim, gap, ch_px, cw_px);
         }
         if !fallback.is_empty() {
             self.emit_text(fallback);
+        }
+    }
+
+    /// Note the links of pictures about to be placed side by side at `row`.
+    fn link_group(
+        &mut self,
+        row: usize,
+        group: &[Arc<Raster>],
+        links: Vec<Option<Arc<str>>>,
+        gap: u32,
+    ) {
+        let (cw_px, ch_px) = self.o.cell;
+        let cells = |px: u32| (px as f64 / cw_px).ceil() as usize;
+        let total = group.iter().map(|r| r.w).sum::<u32>() + gap * (group.len() as u32 - 1);
+        let height = group.iter().map(|r| r.h).max().unwrap_or(0);
+        let rows = (height as f64 / ch_px).ceil().max(1.0) as usize;
+        let left = self.image_col(cells(total).max(1) as u32) as usize;
+        let mut x = 0;
+        for (raster, link) in group.iter().zip(links) {
+            if let Some(link) = link {
+                let start = (x as f64 / cw_px).round() as usize;
+                self.doc.image_links.push(ImageLink {
+                    rows: row..row + rows,
+                    cols: left + start..left + cells(x + raster.w),
+                    link,
+                });
+            }
+            x += raster.w + gap;
         }
     }
 
@@ -1628,7 +1801,8 @@ impl<'a> Renderer<'a> {
         }
         let bg = self.t.code_bg;
         let cw = self.content_width();
-        let inner = cw.saturating_sub(2).max(4);
+        let pad = if cw < 40 { " " } else { "  " };
+        let inner = cw.saturating_sub(2 * pad.len()).max(4);
         let text = text.strip_suffix('\n').unwrap_or(text);
         let theme = self.t;
         let highlighted = self.assets.code.entry(code_key(lang, text));
@@ -1638,43 +1812,20 @@ impl<'a> Renderer<'a> {
             })
             .clone();
 
-        let label = if lang.is_empty() {
-            String::new()
-        } else {
-            lang.to_string()
-        };
-        let mut top = self.prefix(true);
-        let pad = cw.saturating_sub(label.width() + 1);
-        top.push(Span::new(
-            " ".repeat(pad),
-            Style {
-                bg: Some(bg),
-                ..Default::default()
-            },
-        ));
-        top.push(Span::new(
-            format!("{label} "),
-            Style {
-                bg: Some(bg),
-                fg: Some(self.t.muted),
-                italic: true,
-                ..Default::default()
-            },
-        ));
+        let top = self.prefix(true);
         self.push_code_row(top, cw);
-
         for line in lines.iter() {
             for part in hard_wrap(line, inner) {
                 let mut row = self.prefix(false);
                 row.push(Span::new(
-                    " ",
+                    pad,
                     Style {
                         bg: Some(bg),
                         ..Default::default()
                     },
                 ));
                 for mut s in part {
-                    s.style.bg = Some(bg);
+                    s.style.bg.get_or_insert(bg);
                     row.push(s);
                 }
                 self.push_code_row(row, cw);
@@ -1740,7 +1891,7 @@ impl<'a> Renderer<'a> {
         };
 
         let mut p = self.prefix(true);
-        p.push(line("╭", "┬", "╮", &widths));
+        p.push(line("┌", "┬", "┐", &widths));
         self.doc.text(p);
         for (ri, row) in t.rows.iter().enumerate() {
             let is_head = ri < t.header_rows;
@@ -1753,7 +1904,7 @@ impl<'a> Renderer<'a> {
                     let cell = row.get(c).unwrap_or(&empty);
                     let mut text = cell.text.clone();
                     if let Some(f) = text.first_mut() {
-                        f.text = f.text.trim_start().to_string();
+                        f.text = f.text.trim_start_matches(is_space).to_string();
                     }
                     let blank = text.iter().all(|s| s.text.trim().is_empty());
                     let (picture, cols) = self.cell_images(cell, widths[c]);
@@ -1823,19 +1974,21 @@ impl<'a> Renderer<'a> {
                         p.push(s);
                     }
                     p.push(Span::new(" ".repeat(rp + 1), pad_style));
-                    p.push(Span::new("│", b.clone()));
+                    // the stripe runs through the lines between cells
+                    let bg = cell_bg.filter(|_| c + 1 < ncols);
+                    p.push(Span::new("│", Style { bg, ..b.clone() }));
                     x += widths[c] + 3;
                 }
                 self.doc.text(p);
             }
-            if is_head && ri + 1 == t.header_rows {
+            if ri + 1 < t.rows.len() {
                 let mut p = self.prefix(false);
                 p.push(line("├", "┼", "┤", &widths));
                 self.doc.text(p);
             }
         }
         let mut p = self.prefix(false);
-        p.push(line("╰", "┴", "╯", &widths));
+        p.push(line("└", "┴", "┘", &widths));
         self.doc.text(p);
     }
 
@@ -1894,6 +2047,12 @@ impl<'a> Renderer<'a> {
     }
 
     fn html_open(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
+        let id = Token::attr(attrs, "id");
+        let id = id.or_else(|| Token::attr(attrs, "name").filter(|_| name == "a"));
+        if let Some(id) = id {
+            let row = self.doc.rows.len();
+            self.doc.targets.entry(id.to_string()).or_insert(row);
+        }
         if self_closing && STYLE_TAGS.contains(&name) {
             // `<b/>`, `<q/>`: nothing opens, so nothing must stay open
             return;
@@ -1977,7 +2136,11 @@ impl<'a> Renderer<'a> {
                     return;
                 }
                 self.flush_inline();
-                self.block_gap();
+                if name == "p" {
+                    self.paragraph_gap();
+                } else {
+                    self.block_gap();
+                }
                 if !self_closing {
                     let c = align_center || name == "center" || self.centered();
                     self.center.push(c);
@@ -1995,6 +2158,7 @@ impl<'a> Renderer<'a> {
                 let t2 = target.clone();
                 self.push_style(|s| {
                     s.fg = Some(link);
+                    s.underline = true;
                     s.link = t2;
                 });
                 self.html_styles.push("a".into());
@@ -2007,11 +2171,12 @@ impl<'a> Renderer<'a> {
             "code" | "kbd" | "samp" | "tt" if !self.html_pre => {
                 let bg = self.t.inline_code_bg;
                 self.html_style(name, |s| s.bg = Some(bg));
+                self.push_text("\u{a0}");
             }
             "summary" => {
                 self.flush_inline();
-                self.push_text("▸ ");
-                self.html_style(name, |s| s.bold = true);
+                self.push_text("▼ ");
+                self.html_style(name, |_| {});
             }
             "pre" if !self_closing && self.code.is_none() => {
                 self.flush_inline();
@@ -2050,21 +2215,25 @@ impl<'a> Renderer<'a> {
                     self.start(Tag::Item);
                 }
             }
-            "details" | "table" | "tr" => self.flush_inline(),
-            "dl" => {
+            "table" | "tr" => self.flush_inline(),
+            "dl" | "details" => {
                 self.flush_inline();
                 self.block_gap();
             }
             "dt" => {
                 self.flush_inline();
-                self.html_style(name, |s| s.bold = true);
+                self.block_gap();
+                self.html_style(name, |s| {
+                    s.bold = true;
+                    s.italic = true;
+                });
             }
             "dd" => {
                 self.flush_inline();
                 self.html_dd += 1;
                 self.blocks.push(Block::Item {
                     marker: None,
-                    indent: 4,
+                    indent: 2,
                 });
             }
             "li" => {
@@ -2106,6 +2275,7 @@ impl<'a> Renderer<'a> {
             label,
             Style {
                 fg: Some(link),
+                underline: true,
                 link: target,
                 ..Default::default()
             },
@@ -2161,6 +2331,12 @@ impl<'a> Renderer<'a> {
             }
             "pre" => self.close_pre(),
             "code" if self.html_pre => {}
+            "code" | "kbd" | "samp" | "tt"
+                if self.html_styles.last().is_some_and(|s| s == name) =>
+            {
+                self.push_text("\u{a0}");
+                self.close_html_style(name);
+            }
             "sup" | "sub" => self.end_script(name == "sup"),
             "picture" => self.picture = None,
             "video" | "audio" => self.media = None,
@@ -2246,11 +2422,15 @@ impl<'a> Renderer<'a> {
         self.flush_inline();
         let (cw, ch) = self.o.cell;
         let (w, h) = ((cw * 2.0).round() as u32, ch.round() as u32);
-        let rgb = |c: Rgb| (c.0, c.1, c.2);
-        for (row, col, checked) in std::mem::take(&mut self.checkboxes) {
+        let page = Rgb::hex(if self.t.dark { 0x0d1117 } else { 0xffffff });
+        for (row, col, icon) in std::mem::take(&mut self.icons) {
             if matches!(self.doc.rows.get(row), Some(Row::Text { .. })) {
-                let raster =
-                    crate::raster::checkbox(checked, w, h, rgb(self.t.accent), rgb(self.t.muted));
+                let raster = match icon {
+                    Icon::Checkbox { checked } => {
+                        crate::raster::checkbox(checked, w, h, rgb(self.t.muted), rgb(page))
+                    }
+                    Icon::Octicon { path, color } => crate::raster::icon(path, w, h, rgb(color)),
+                };
                 self.doc.overlay(Arc::new(raster), row, col, 2, 1);
             }
         }
@@ -2305,9 +2485,71 @@ fn lines_width(spans: &[Span]) -> usize {
     }
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
     text.split('\n')
-        .map(|l| l.trim().width())
+        .map(|l| l.trim_matches(is_space).width())
         .max()
         .unwrap_or(0)
+}
+
+/// Name of a heading in links, as GitHub makes it.
+fn slug(heading: &str) -> String {
+    heading
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+fn rgb(c: Rgb) -> (u8, u8, u8) {
+    (c.0, c.1, c.2)
+}
+
+/// Number of an ordered list item at a list nesting depth, as on GitHub:
+/// decimal, then roman numerals, then letters.
+fn ordinal(n: u64, depth: usize) -> String {
+    match depth {
+        1 if (1..4000).contains(&n) => roman(n),
+        2.. if n > 0 => letters(n),
+        _ => n.to_string(),
+    }
+}
+
+fn roman(mut n: u64) -> String {
+    const DIGITS: &[(u64, &str)] = &[
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for &(value, digit) in DIGITS {
+        while n >= value {
+            out.push_str(digit);
+            n -= value;
+        }
+    }
+    out
+}
+
+/// a, b, … z, aa, ab, …
+fn letters(mut n: u64) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push(b'a' + (n % 26) as u8);
+        n /= 26;
+    }
+    out.iter().rev().map(|&b| b as char).collect()
 }
 
 fn heading_num(l: HeadingLevel) -> u8 {
@@ -2558,19 +2800,19 @@ mod tests {
         assert_eq!(rows[0], "Title");
         assert!(rows[1].starts_with("━━━"));
         assert!(rows.iter().any(|r| r == "Hello world 🎉"));
-        assert!(rows.iter().any(|r| r == "☑ done"));
-        assert!(rows.iter().any(|r| r == "☐ todo"));
+        assert!(rows.iter().any(|r| r == "  ☑ done"));
+        assert!(rows.iter().any(|r| r == "  ☐ todo"));
         assert!(rows.iter().any(|r| r.contains("Note")));
-        assert!(rows.iter().any(|r| r == "▎ careful"));
+        assert!(rows.iter().any(|r| r == "▌ careful"));
     }
 
     #[test]
     fn table_layout() {
         let rows = render("| a | b |\n|---|--:|\n| 1 | 22 |\n", 40);
-        assert_eq!(rows[0], "╭───┬────╮");
+        assert_eq!(rows[0], "┌───┬────┐");
         assert_eq!(rows[2], "├───┼────┤");
         assert_eq!(rows[3], "│ 1 │ 22 │");
-        assert_eq!(rows[4], "╰───┴────╯");
+        assert_eq!(rows[4], "└───┴────┘");
     }
 
     #[test]
@@ -2590,8 +2832,8 @@ mod tests {
         );
         assert_eq!(rows[0], "A¹ and B².");
         let after = rows.iter().position(|r| r == "After.").unwrap();
-        let first = rows.iter().position(|r| r == "1. first").unwrap();
-        let second = rows.iter().position(|r| r == "2. second").unwrap();
+        let first = rows.iter().position(|r| r == " 1. first").unwrap();
+        let second = rows.iter().position(|r| r == " 2. second").unwrap();
         assert!(after < first && first < second);
     }
 
@@ -2607,13 +2849,118 @@ mod tests {
     }
 
     #[test]
+    fn lists_like_github() {
+        // blank lines between the items of a loose list only
+        let rows = render("- a\n- b\n\ntext\n\n- c\n\n- d\n\n  e\n  - f\n", 40);
+        let want = [
+            "  • a",
+            "  • b",
+            "",
+            "text",
+            "",
+            "  • c",
+            "",
+            "  • d",
+            "",
+            "    e",
+            "",
+            "      ◦ f",
+        ];
+        let rows: Vec<_> = rows.iter().map(|r| r.trim_end()).collect();
+        assert_eq!(rows, want);
+        // numbers: decimal, roman, letters
+        let rows = render("9. a\n10. b\n    1. c\n    2. d\n       1. e\n", 40);
+        let want = [" 9. a", "10. b", "     i. c", "    ii. d", "         a. e"];
+        assert_eq!(rows, want);
+        assert_eq!((roman(1994), letters(28)), ("mcmxciv".into(), "ab".into()));
+    }
+
+    #[test]
+    fn links_within_the_document() {
+        let theme = Theme::new(true);
+        let o = LayoutOpts {
+            width: 40,
+            fg: Rgb(255, 255, 255),
+            cell: (10.0, 20.0),
+            theme: &theme,
+            text_sizing: false,
+            graphics: false,
+            offline: true,
+            wait: true,
+            remote_scroll: false,
+            max_img_h: 400.0,
+        };
+        let md = "go [there](#the-code--more) or [web](https://a.io)[^n]\n\n# The `code` & :rocket: More!\n\n# Same\n\n# Same\n\n<a name=\"Old\"></a>\n\n# Ünï\n\n[^n]: note\n";
+        let doc = Markdown::new(md.into(), Base::Dir(".".into())).layout(&o);
+        let row = |text: &str| (0..doc.rows.len()).rposition(|i| doc.plain(i).contains(text));
+        assert_eq!(doc.target("#the-code--rocket-more"), row("More!"));
+        assert_eq!(doc.target("#same-1"), row("Same"));
+        assert!(doc.target("#same") < doc.target("#same-1"));
+        assert_eq!(doc.target("#%C3%BCn%C3%AF"), row("Ünï"));
+        assert!(doc.target("#Old").is_some());
+        assert_eq!(doc.target("#nowhere"), None);
+        assert_eq!(doc.link_at(0, 2), None);
+        assert_eq!(doc.link_at(0, 3).as_deref(), Some("#the-code--more"));
+        assert_eq!(doc.link_at(0, 7).as_deref(), Some("#the-code--more"));
+        assert_eq!(doc.link_at(0, 12).as_deref(), Some("https://a.io"));
+        assert_eq!(doc.link_at(0, 15).as_deref(), Some("#fn-1"));
+        assert_eq!(doc.target("#fn-1"), row("note"));
+        assert_eq!((doc.link_at(0, 39), doc.link_at(999, 0)), (None, None));
+    }
+
+    #[test]
+    fn linked_images() {
+        let dir = std::env::temp_dir().join(format!("shw-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="50"><rect width="60" height="50" fill="red"/></svg>"#;
+        std::fs::write(dir.join("p.svg"), svg).unwrap();
+        let theme = Theme::new(true);
+        let o = LayoutOpts {
+            width: 60,
+            fg: Rgb(255, 255, 255),
+            cell: (10.0, 20.0),
+            theme: &theme,
+            text_sizing: false,
+            graphics: true,
+            offline: true,
+            wait: true,
+            remote_scroll: false,
+            max_img_h: 400.0,
+        };
+        let md = "[![a](p.svg)](https://a.io) [![b](p.svg)](https://b.io) ![c](p.svg)\n";
+        let doc = Markdown::new(md.into(), Base::Dir(dir.clone())).layout(&o);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 6 cells each with half a cell between them, 3 rows
+        assert_eq!(doc.link_at(2, 0).as_deref(), Some("https://a.io"));
+        assert_eq!(doc.link_at(0, 10).as_deref(), Some("https://b.io"));
+        assert_eq!((doc.link_at(0, 16), doc.link_at(3, 0)), (None, None));
+    }
+
+    #[test]
+    fn inline_code_keeps_its_padding() {
+        let rows = render("with `code` and `x y`.\n\n| `a` |\n|---|\n| b |\n", 40);
+        assert_eq!(rows[0], "with  code  and  x y .");
+        assert_eq!(rows[3], "│  a  │");
+    }
+
+    #[test]
+    fn alerts_and_code_blocks_have_gaps() {
+        let rows = render("> [!TIP]\n> text\n", 40);
+        assert_eq!(rows, ["▌ 💡 Tip", "▌ ", "▌ text"]);
+        // between two code blocks: the padding of the first is no gap
+        let rows = render("```\na\n```\n```\nb\n```\n", 8);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[3], "");
+    }
+
+    #[test]
     fn html_definition_list() {
         let rows = render(
             "<dl>\n<dt>Term</dt>\n<dd>Meaning of it.</dd>\n</dl>\n\nAfter\n",
             40,
         );
         assert_eq!(rows[0], "Term");
-        assert_eq!(rows[1], "    Meaning of it.");
+        assert_eq!(rows[1], "  Meaning of it.");
         assert_eq!(rows.last().unwrap(), "After");
     }
 
@@ -2625,7 +2972,16 @@ mod tests {
         );
         assert_eq!(
             rows,
-            ["5. five", "6. six", "", "• a", "  ◦ in", "• b", "", "After"]
+            [
+                " 5. five",
+                " 6. six",
+                "",
+                "  • a",
+                "      ◦ in",
+                "  • b",
+                "",
+                "After"
+            ]
         );
         // stray closing tags change nothing
         assert_eq!(render("</ul></li> text\n", 40), ["text"]);
@@ -2640,9 +2996,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "a m s “q” v t",
+                "a m s “q” v  t ",
                 "",
-                "▎ quoted text",
+                "▌ quoted text",
                 "",
                 "▶ demo.mp4",
                 "",
@@ -2662,11 +3018,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "╭─────┬───────────╮",
+                "┌─────┬───────────┐",
                 "│ a   │ b         │",
+                "├─────┼───────────┤",
                 "│ x y │ fn f() {} │",
                 "│ 1 2 │           │",
-                "╰─────┴───────────╯",
+                "└─────┴───────────┘",
             ]
         );
         // HTML lists and <pre> inside pipe table cells
@@ -2686,16 +3043,16 @@ mod tests {
         assert_eq!(rows.last().unwrap(), "More");
         // a table left open ends at the next Markdown block...
         let rows = render("<table>\n<tr><td>a</td></tr>\n\nafter\n", 40);
-        assert_eq!(rows, ["╭───╮", "│ a │", "╰───╯", "", "after"]);
+        assert_eq!(rows, ["┌───┐", "│ a │", "└───┘", "", "after"]);
         // ...but not at a blank line between its rows
         let rows = render(
             "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>\n",
             40,
         );
-        assert_eq!(rows, ["╭───╮", "│ a │", "│ b │", "╰───╯"]);
+        assert_eq!(rows, ["┌───┐", "│ a │", "├───┤", "│ b │", "└───┘"]);
         // misnested: </blockquote> also closes the list left open in it
         let rows = render("<blockquote>\n<ul><li>x\n</blockquote>\n\nAfter\n", 40);
-        assert_eq!(rows, ["▎ • x", "", "After"]);
+        assert_eq!(rows, ["▌   • x", "", "After"]);
         // self-closing style tags leave nothing open
         assert_eq!(render("a <q/> <b/>x <a/>y\n", 40), ["a x y"]);
         // <video> with its file in <source>
@@ -2810,12 +3167,13 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "╭───────┬───────╮",
+                "┌───────┬───────┐",
                 "│ Name  │ Value │",
                 "├───────┼───────┤",
                 "│ alpha │ 1     │",
+                "├───────┼───────┤",
                 "│ beta  │ 22    │",
-                "╰───────┴───────╯",
+                "└───────┴───────┘",
                 "",
                 "After",
             ]
@@ -2828,13 +3186,13 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "╭──────┬───╮",
+                "┌──────┬───┐",
                 "│ Head │ a │",
                 "│ text │ b │",
                 "│ • l1 │   │",
-                "╰──────┴───╯",
+                "└──────┴───┘",
                 "",
-                "• after",
+                "  • after",
             ]
         );
         // nested tables are flattened into the cell; an unclosed table ends with the document
@@ -2854,14 +3212,14 @@ mod tests {
         );
         assert_eq!(rows, ["x", "", "y"]);
         let rows = render("<pre>\na &amp; <b>b</b>\n    c\n</pre>\n", 40);
-        assert!(rows.iter().any(|r| r.starts_with(" a & b ")));
-        assert!(rows.iter().any(|r| r.starts_with("     c ")));
+        assert!(rows.iter().any(|r| r.starts_with("  a & b ")));
+        assert!(rows.iter().any(|r| r.starts_with("      c ")));
         let rows = render(
             "<pre><code class=\"language-rust\">fn f() {}\n</code></pre>\n",
             40,
         );
-        assert!(rows[0].trim() == "rust");
-        assert!(rows[1].starts_with(" fn f() {}"));
+        assert!(rows[0].trim().is_empty());
+        assert!(rows[1].starts_with("  fn f() {}"));
     }
 
     #[test]
@@ -2956,9 +3314,9 @@ mod tests {
         assert_eq!(rows[3], "│        │ text │");
         assert_eq!(rows[5], "│        │      │");
         // second row: caption above the picture, alt text for the missing one
-        assert_eq!(overlays[1].start, 7);
-        assert!(rows[6].starts_with("│ cap    │") && rows[6].contains('m'));
-        assert_eq!(rows.len(), 11);
+        assert_eq!(overlays[1].start, 8);
+        assert!(rows[7].starts_with("│ cap    │") && rows[7].contains('m'));
+        assert_eq!(rows.len(), 12);
     }
 
     #[test]

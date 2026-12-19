@@ -32,8 +32,9 @@ pub struct Theme {
     pub important: Rgb,
     pub warning: Rgb,
     pub caution: Rgb,
+    /// Bars of note, tip, important, warning and caution alerts.
+    pub alert_bars: [Rgb; 5],
     pub search_bg: Rgb,
-    pub syntect: &'static str,
     /// Explicit page (fg, bg) when the theme differs from the terminal background.
     pub page: Option<(Rgb, Rgb)>,
 }
@@ -62,7 +63,7 @@ impl Theme {
                 border: Rgb::hex(0x3d444d),
                 link: Rgb::hex(0x4493f8),
                 code_bg: Rgb::hex(0x151b23),
-                inline_code_bg: Rgb::hex(0x2a313c),
+                inline_code_bg: Rgb::hex(0x1f232a),
                 bar_bg: Rgb::hex(0x212830),
                 bar_fg: Rgb::hex(0xd1d7e0),
                 accent: Rgb::hex(0x4493f8),
@@ -71,8 +72,8 @@ impl Theme {
                 important: Rgb::hex(0xab7df8),
                 warning: Rgb::hex(0xd29922),
                 caution: Rgb::hex(0xf85149),
+                alert_bars: [0x1f6feb, 0x238636, 0x8957e5, 0x9e6a03, 0xda3633].map(Rgb::hex),
                 search_bg: Rgb::hex(0x9e6a03),
-                syntect: "base16-ocean.dark",
                 page: None,
             }
         } else {
@@ -91,8 +92,8 @@ impl Theme {
                 important: Rgb::hex(0x8250df),
                 warning: Rgb::hex(0x9a6700),
                 caution: Rgb::hex(0xd1242f),
+                alert_bars: [0x0969da, 0x1a7f37, 0x8250df, 0x9a6700, 0xcf222e].map(Rgb::hex),
                 search_bg: Rgb::hex(0xfff8c5),
-                syntect: "InspiredGitHub",
                 page: None,
             }
         }
@@ -233,7 +234,9 @@ pub fn write_spans(
             .style
             .link
             .as_deref()
-            .filter(|u| !u.chars().any(is_control));
+            .filter(|u| !u.chars().any(is_control))
+            // links within the document are followed by the pager
+            .filter(|u| !u.starts_with('#'));
         if link != cur_link {
             match link {
                 Some(url) => out.push_str(&format!("\x1b]8;;{url}\x1b\\")),
