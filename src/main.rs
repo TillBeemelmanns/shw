@@ -9,9 +9,11 @@ mod doc;
 mod fetch;
 mod image_view;
 mod kitty;
+mod link;
 mod markdown;
 mod pager;
 mod raster;
+mod stream;
 mod term;
 mod ui;
 mod video;
@@ -359,7 +361,7 @@ fn md_opts<'a>(ctx: &'a Ctx, ws: WinSize, width: usize, wait: bool) -> LayoutOpt
         width,
         cell: ws.cell(),
         theme: &ctx.theme,
-        text_sizing: ctx.caps.text_sizing && !ctx.kitty.placeholders,
+        text_sizing: ctx.caps.text_sizing && ctx.env.fzf.is_none(),
         graphics: ctx.caps.graphics,
         offline: ctx.opts.offline,
         wait,
@@ -742,7 +744,10 @@ fn doctor(ctx: &Ctx) {
         ctx.kitty.transfer,
         if ctx.kitty.compress { " + png" } else { "" }
     );
-    println!("  unicode placeholders {}", yes(ctx.kitty.placeholders));
+    println!(
+        "  unicode placeholders {}",
+        yes(ctx.kitty.placeholders || ctx.caps.placeholders)
+    );
     println!(
         "  background           {}",
         if ctx.caps.dark { "dark" } else { "light" }

@@ -125,6 +125,8 @@ pub struct Caps {
     pub file_transfer: bool,
     pub shm_transfer: bool,
     pub text_sizing: bool,
+    /// The terminal draws images at Unicode placeholder cells.
+    pub placeholders: bool,
     pub dark: bool,
     /// Default foreground colour reported via OSC 10.
     pub fg: Option<(u8, u8, u8)>,
@@ -141,6 +143,7 @@ impl Default for Caps {
             file_transfer: false,
             shm_transfer: false,
             text_sizing: false,
+            placeholders: false,
             dark: true,
             fg: None,
             cell_px: None,
@@ -256,6 +259,8 @@ pub fn probe(env: &Env, timeout: Duration) -> Caps {
     if !env.tmux {
         // Text sizing protocol: if supported, a w=2 space advances the cursor two cells.
         q += "\r\x1b]66;w=2; \x07\x1b[6n\r\x1b[2K";
+        // name of the terminal (XTVERSION)
+        q += "\x1b[>q";
     }
     q += "\x1b[c";
 
@@ -296,6 +301,10 @@ pub fn probe(env: &Env, timeout: Duration) -> Caps {
         .map(|(r, g, b)| ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8));
     caps.cell_px = parse_cell_size(&s);
     caps.text_sizing = parse_cpr_col(&s) == Some(3);
+    caps.placeholders = parse_version(&s).is_some_and(|v| {
+        let v = v.to_ascii_lowercase();
+        v.starts_with("ghostty") || v.starts_with("kitty")
+    });
     if env.tmux {
         // tmux swallows graphics replies; trust the outer terminal.
         caps.graphics = true;
@@ -357,6 +366,11 @@ fn parse_cell_size(s: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn parse_version(s: &str) -> Option<&str> {
+    let v = &s[s.find("\x1bP>|")? + 4..];
+    v.split('\x1b').next()
+}
+
 fn parse_cpr_col(s: &str) -> Option<u32> {
     // Find "\x1b[<row>;<col>R"
     let bytes = s.as_bytes();
@@ -389,6 +403,10 @@ mod tests {
         assert_eq!(parse_bg(s), Some(true));
         assert_eq!(parse_cell_size(s), Some((17, 36)));
         assert_eq!(parse_cpr_col(s), Some(3));
+        assert_eq!(
+            parse_version("\x1bP>|ghostty 1.3.0\x1b\\\x1b[?62;22c"),
+            Some("ghostty 1.3.0")
+        );
         assert_eq!(parse_bg("\x1b]11;rgb:ffff/ffff/ffff\x07"), Some(false));
         assert_eq!(
             parse_osc_rgb("\x1b]10;rgb:ffff/8080/0000\x1b\\", "10"),

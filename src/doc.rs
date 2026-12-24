@@ -47,6 +47,14 @@ pub struct DocImage {
     pub start: usize,
     pub id: u32,
     pub sent: bool,
+    /// Identifies the picture while `id` changes with each version sent.
+    pub key: u32,
+    /// Pixels of the version the terminal shows, when streamed (see `stream`).
+    pub shown: u64,
+    /// When that version was sent.
+    pub at: Option<Instant>,
+    /// Encoded bytes per pixel, once known.
+    pub cost: Option<f64>,
     /// Text represented by the image (headings), used for search.
     pub alt: String,
     /// Drawn over text rows that leave room for it (task list checkbox,
@@ -54,6 +62,15 @@ pub struct DocImage {
     pub overlay: bool,
     /// Animation (GIF, WebP, APNG) whose current frame `raster` shows.
     pub anim: Option<Anim>,
+}
+
+impl DocImage {
+    /// Encoded size per pixel, guessed before the first encoding: photos are
+    /// far larger than typeset text and drawings, which have transparency.
+    pub fn bytes_per_px(&self) -> f64 {
+        self.cost
+            .unwrap_or(if self.raster.ch == 3 { 1.5 } else { 0.2 })
+    }
 }
 
 /// Playback state of an animated picture in a document.
@@ -200,6 +217,10 @@ impl Doc {
             start,
             id: crate::kitty::next_id(),
             sent: false,
+            key: crate::kitty::next_id(),
+            shown: 0,
+            at: None,
+            cost: None,
             alt,
             overlay: false,
             anim: None,
@@ -223,6 +244,10 @@ impl Doc {
             start: row,
             id: crate::kitty::next_id(),
             sent: false,
+            key: crate::kitty::next_id(),
+            shown: 0,
+            at: None,
+            cost: None,
             alt: String::new(),
             overlay: true,
             anim: None,
