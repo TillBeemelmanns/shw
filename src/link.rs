@@ -99,30 +99,40 @@ struct Watch {
     stop: Arc<AtomicBool>,
 }
 
-fn ask_tmux(pane: &str) -> Option<(Option<Ports>, bool)> {
+/// Ask tmux for a format `field` of the client that shows `pane`, and whether
+/// the pane is on screen.
+pub fn ask_tmux(pane: &str, field: &str) -> Option<(String, bool)> {
+    let format = format!(
+        "{field} \
+         #{{?#{{&&:#{{window_active}},#{{session_attached}}}},#{{?window_zoomed_flag,#{{pane_active}},1}},0}}"
+    );
     let out = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{client_pid} \
-             #{?#{&&:#{window_active},#{session_attached}},#{?window_zoomed_flag,#{pane_active},1},0}",
-        ])
+        .args(["display-message", "-p", "-t", pane, &format])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    let out = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (pid, visible) = out.trim_end().rsplit_once(' ')?;
-    let ports = pid.trim().parse::<u32>().ok().and_then(|pid| {
+    parse_tmux(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The field is empty if no client is attached.
+fn parse_tmux(s: &str) -> Option<(String, bool)> {
+    let (field, visible) = s.trim_end().rsplit_once(' ')?;
+    Some((field.trim().to_string(), visible == "1"))
+}
+
+/// The ssh connection of the tmux client that shows `pane`, and whether the
+/// pane is on screen.
+fn tmux_ports(pane: &str) -> Option<(Option<Ports>, bool)> {
+    let (pid, visible) = ask_tmux(pane, "#{client_pid}")?;
+    let ports = pid.parse::<u32>().ok().and_then(|pid| {
         let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
         env.split(|b| *b == 0)
             .find_map(|v| v.strip_prefix(b"SSH_CONNECTION="))
             .and_then(|v| parse_connection(std::str::from_utf8(v).ok()?))
     });
-    Some((ports, visible == "1"))
+    Some((ports, visible))
 }
 
 impl Watch {
@@ -146,7 +156,7 @@ impl Watch {
                     if let Some(pane) = &pane {
                         // a tmux that can't be asked is assumed to show the pane
                         let visible;
-                        (ports, visible) = ask_tmux(pane).unwrap_or((None, true));
+                        (ports, visible) = tmux_ports(pane).unwrap_or((None, true));
                         let mut c = client.lock().unwrap();
                         c.ports = ports;
                         c.visible = visible.then(|| c.visible.unwrap_or_else(Instant::now));
@@ -314,6 +324,20 @@ mod tests {
         assert_eq!(parse_queue(table, (22, 1)), None);
         let ss = "0 72 10.0.0.1:22 10.0.0.2:61878\n\t cubic rto:241 rtt:40.268/12.427 minrtt:32.5 snd_wnd:131072\n";
         assert_eq!(parse_rtt(ss), Some(0.0325));
+    }
+
+    #[test]
+    fn tmux_output_parses() {
+        assert_eq!(
+            parse_tmux("/dev/pts/7 1\n"),
+            Some(("/dev/pts/7".into(), true))
+        );
+        assert_eq!(
+            parse_tmux("/dev/ttys003 0\n"),
+            Some(("/dev/ttys003".into(), false))
+        );
+        // no client attached
+        assert_eq!(parse_tmux(" 0\n"), Some((String::new(), false)));
     }
 
     #[test]

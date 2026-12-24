@@ -15,7 +15,6 @@
 //! Linux the send queue of the ssh connection tells how much is on its way.
 
 use std::collections::VecDeque;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +22,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use crate::kitty::{next_id, Kitty};
-use crate::link::Link;
+use crate::link::{ask_tmux, Link};
 
 /// How much longer than a round trip the oldest frame may be unanswered
 /// before further frames wait.
@@ -107,7 +106,7 @@ impl Gauge {
             while !stop.load(Ordering::Relaxed) {
                 if asked.is_none_or(|t| t.elapsed() >= ASK) {
                     asked = Some(Instant::now());
-                    let Some((name, vis)) = ask_tmux(&pane) else {
+                    let Some((name, vis)) = tmux_tty(&pane) else {
                         failed.store(true, Ordering::Relaxed);
                         return;
                     };
@@ -181,29 +180,8 @@ impl Drop for Tty {
 
 /// The tty of the client that shows `pane`, and whether the pane is on
 /// screen.
-fn ask_tmux(pane: &str) -> Option<(String, bool)> {
-    let out = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{client_tty} \
-             #{?#{&&:#{window_active},#{session_attached}},#{?window_zoomed_flag,#{pane_active},1},0}",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_tmux(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_tmux(s: &str) -> Option<(String, bool)> {
-    let (tty, vis) = s.trim().rsplit_once(' ')?;
-    tty.starts_with('/').then(|| (tty.to_string(), vis == "1"))
+fn tmux_tty(pane: &str) -> Option<(String, bool)> {
+    ask_tmux(pane, "#{client_tty}").filter(|(tty, _)| tty.starts_with('/'))
 }
 
 /// Pacing from what tmux makes of shw's output.
@@ -584,20 +562,6 @@ mod tests {
         ev.push(q.clone());
         p.filter(&mut ev, Instant::now());
         assert_eq!(ev, vec![q]);
-    }
-
-    #[test]
-    fn tmux_output_parses() {
-        assert_eq!(
-            parse_tmux("/dev/pts/7 1\n"),
-            Some(("/dev/pts/7".into(), true))
-        );
-        assert_eq!(
-            parse_tmux("/dev/ttys003 0\n"),
-            Some(("/dev/ttys003".into(), false))
-        );
-        // no client attached
-        assert_eq!(parse_tmux(" 0\n"), None);
     }
 
     #[test]

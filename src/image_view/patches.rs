@@ -95,15 +95,8 @@ impl Cache {
 
     pub(super) fn nudge(&self, ctx: &Ctx, out: &mut Vec<u8>) {
         for p in self.patches.iter().filter(|p| p.visible) {
-            ctx.kitty.cmd(
-                out,
-                &format!(
-                    "a=p,U=1,i={},p=1,c={},r={},q=2",
-                    p.id,
-                    p.rect.width(),
-                    p.rect.height()
-                ),
-            );
+            ctx.kitty
+                .place(out, p.id, p.rect.width() as u32, p.rect.height() as u32);
         }
     }
 
@@ -309,14 +302,7 @@ impl Viewer<'_> {
             let (col, row) = (i.x - x, i.y - y);
             let (left, top) = (i.x - p.rect.x, i.y - p.rect.y);
             if k.placeholders {
-                k.cmd(
-                    &mut out,
-                    &format!(
-                        "a=p,U=1,i={id},p=1,c={},r={},q=2",
-                        p.rect.width(),
-                        p.rect.height()
-                    ),
-                );
+                k.place(&mut out, id, p.rect.width() as u32, p.rect.height() as u32);
                 for line in 0..i.height() {
                     out.extend_from_slice(
                         format!(

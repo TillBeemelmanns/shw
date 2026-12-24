@@ -121,11 +121,11 @@ struct Proxy {
     region: (f64, f64, f64, f64),
 }
 
-/// Where the visible window falls in a proxy's placeholder grid.
 /// A rectangle (x, y, w, h) and an (x, y) pair, in pixels.
 type Rect = (f64, f64, f64, f64);
 type Pair = (f64, f64);
 
+/// Where the visible window falls in a proxy's placeholder grid.
 struct GridLayout {
     /// Grid size in cells (columns, rows).
     grid: (u32, u32),
@@ -860,13 +860,7 @@ impl<'a> Viewer<'a> {
                 // Replace the virtual placement (same image and placement id)
                 // instead of deleting it first: a delete would leave the cells
                 // without an image for a moment (flicker).
-                k.cmd(
-                    &mut out,
-                    &format!(
-                        "a=p,U=1,i={id},p=1,c={},r={},q=2",
-                        layout.grid.0, layout.grid.1
-                    ),
-                );
+                k.place(&mut out, id, layout.grid.0, layout.grid.1);
                 p.grid = Some(layout.grid);
             }
         }
@@ -1158,14 +1152,7 @@ impl<'a> Viewer<'a> {
                 ),
                 self.pic.is_animated(),
             );
-            if !self.drawn {
-                // The previous file's text may still be on screen.
-                let rows = (ah / ch).round().max(1.0) as u32;
-                let erase = crate::app::erase_around(rows, ws.cols as u32, None);
-                out.extend_from_slice(erase.as_bytes());
-            }
         }
-        self.drawn = true;
         if !interruptible {
             self.cache.clear(self.ctx, &mut out);
         }
@@ -1189,7 +1176,7 @@ impl<'a> Viewer<'a> {
         self.cur = 1 - self.cur;
         self.shown = true;
         out.extend_from_slice(self.status(ws).as_bytes());
-        crate::app::replace_previous(self.ctx, &mut out);
+        self.take_screen(ws, &mut out);
         out.extend_from_slice(b"\x1b[?2026l");
         crate::app::trace(format!("render: encoded {} KB", out.len() / 1024));
         let mut evs = Vec::new();
@@ -1239,10 +1226,7 @@ impl<'a> Viewer<'a> {
         {
             if id == self.ids[self.cur] {
                 let mut out = Vec::new();
-                self.ctx.kitty.cmd(
-                    &mut out,
-                    &format!("a=p,U=1,i={id},p=1,c={cols},r={rows},q=2"),
-                );
+                self.ctx.kitty.place(&mut out, id, cols, rows);
                 self.ctx.write(&out);
             }
         }

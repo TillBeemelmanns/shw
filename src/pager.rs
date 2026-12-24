@@ -220,20 +220,19 @@ fn advance_animations(ctx: &Ctx, doc: &mut Doc, st: &mut State) -> bool {
 /// the pictures on screen or, when they are streamed, all of them.
 /// Match the actual pixels as well as the cell geometry. The Markdown
 /// renderer shares whole rasters but rebuilds strips on each layout.
-fn reuse_uploads(old: &mut Doc, new: &mut Doc, rows: std::ops::Range<usize>) {
+fn reuse_uploads(old: &mut Doc, new: &mut Doc, rows: Option<std::ops::Range<usize>>) {
     for im in new.images.iter_mut().filter(|im| {
-        im.anim.is_none() && im.start < rows.end && im.start + im.rows as usize > rows.start
+        im.anim.is_none()
+            && rows
+                .as_ref()
+                .is_none_or(|r| im.start < r.end && im.start + im.rows as usize > r.start)
     }) {
         if let Some(prev) = old.images.iter_mut().find(|p| {
             p.key != 0
-                && (p.sent || rows.end == usize::MAX)
+                && (p.sent || rows.is_none())
                 && p.anim.is_none()
                 && (p.cols, p.rows) == (im.cols, im.rows)
-                && (Arc::ptr_eq(&p.raster, &im.raster)
-                    || (p.raster.w == im.raster.w
-                        && p.raster.h == im.raster.h
-                        && p.raster.ch == im.raster.ch
-                        && p.raster.data == im.raster.data))
+                && p.raster == im.raster
         }) {
             (im.id, im.key, im.sent) = (prev.id, prev.key, prev.sent);
             (im.shown, im.at, im.cost) = (prev.shown, prev.at, prev.cost);
@@ -254,7 +253,7 @@ fn relayout(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State, ws: 
     }
     .min(next.rows.len().saturating_sub(view));
     if let Some(s) = &mut st.stream {
-        reuse_uploads(doc, &mut next, 0..usize::MAX);
+        reuse_uploads(doc, &mut next, None);
         for im in doc.images.iter().filter(|im| im.sent) {
             s.retire(im.id);
         }
@@ -262,7 +261,7 @@ fn relayout(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State, ws: 
         return;
     }
     if ctx.kitty.network && ctx.kitty.inline() {
-        reuse_uploads(doc, &mut next, st.top..st.top + view);
+        reuse_uploads(doc, &mut next, Some(st.top..st.top + view));
     }
     let mut out = std::mem::take(&mut st.stale);
     free_images(ctx, doc, st, &mut out);
@@ -944,7 +943,7 @@ mod tests {
         add_image(&mut new, 3, 2); // changed pixels
         add_image(&mut new, 1, 2);
         add_image(&mut new, 1, 2); // duplicate needs a distinct placement
-        reuse_uploads(&mut old, &mut new, 1..5);
+        reuse_uploads(&mut old, &mut new, Some(1..5));
         assert_eq!(
             new.images.iter().map(|im| im.sent).collect::<Vec<_>>(),
             [false, false, false, true, false]

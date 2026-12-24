@@ -10,7 +10,7 @@ use fast_image_resize as fr;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 /// A packed 8-bit RGB or RGBA image (straight alpha).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raster {
     pub w: u32,
     pub h: u32,

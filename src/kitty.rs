@@ -35,16 +35,15 @@ impl std::fmt::Display for Transfer {
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
-/// Allocate an image id. Ids stay below 2^24 so they can be encoded in a
-/// true-colour foreground for Unicode placeholders, and are randomised per
-/// process so inline images of earlier runs are not replaced.
 /// z-index that puts an image below cells with a non-default background, so
 /// status bars (which have a background colour) always cover it.
 pub const Z_BELOW_BG: &str = "z=-1073741825";
 
+/// Allocate an image id. Ids stay below 2^24 so they can be encoded in a
+/// true-colour foreground for Unicode placeholders, and are randomised per
+/// process so inline images of earlier runs are not replaced.
 pub fn next_id() -> u32 {
-    let mut cur = NEXT_ID.load(Ordering::Relaxed);
-    if cur == 0 {
+    if NEXT_ID.load(Ordering::Relaxed) == 0 {
         let seed = std::process::id()
             ^ std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -52,13 +51,11 @@ pub fn next_id() -> u32 {
                 .unwrap_or(7);
         let start = (seed.wrapping_mul(2654435761) % 0xE0_0000) + 0x10_0000;
         let _ = NEXT_ID.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
-        cur = NEXT_ID.load(Ordering::Relaxed);
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     if id >= 0xFF_FFF0 {
         NEXT_ID.store(0x10_0000, Ordering::Relaxed);
     }
-    let _ = cur;
     id
 }
 
@@ -256,8 +253,7 @@ impl Kitty {
     /// Keep moving frames cheap to encode. For stills over SSH the smaller
     /// transfer is worth spending more time in DEFLATE.
     pub fn transmit_frame(&self, out: &mut Vec<u8>, img: &Raster, keys: &str, moving: bool) {
-        let f = if img.ch == 4 { 32 } else { 24 };
-        let base = format!("{keys},q=2,f={f},s={},v={}", img.w, img.h);
+        let base = raw_keys(img, keys);
         let b64 = base64::engine::general_purpose::STANDARD;
         match self.transfer {
             Transfer::Shm => {
@@ -281,73 +277,30 @@ impl Kitty {
         }
         // Over ssh, send PNG: its per-row prediction filters shrink photos far
         // more than zlib on raw pixels (~40% less), and fast PNG encodes quicker.
-        if self.compress && img.data.len() > 4096 {
-            let compression = if self.network && !moving {
+        let compression = (self.compress && img.data.len() > 4096).then_some({
+            if self.network && !moving {
                 CompressionType::Level(3)
             } else {
                 CompressionType::Fast
-            };
-            if let Some(png) = encode_png(img, compression).filter(|p| p.len() < img.data.len()) {
-                let ctrl = format!("{keys},q=2,f=100");
-                self.write_chunks(out, &ctrl, b64.encode(png).as_bytes());
-                return;
             }
-        }
-        self.write_chunks(out, &base, b64.encode(&img.data).as_bytes());
-    }
-
-    /// Encode a still to be sent piece by piece. `keys` lacks the image id.
-    pub fn upload(&self, img: &Raster, keys: &str) -> Upload {
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let png = encode_png(img, CompressionType::Level(3)).filter(|p| p.len() < img.data.len());
-        let (ctrl, data) = match png {
-            Some(png) => (format!("{keys},f=100"), b64.encode(png)),
-            None => {
-                let f = if img.ch == 4 { 32 } else { 24 };
-                let ctrl = format!("{keys},f={f},s={},v={}", img.w, img.h);
-                (ctrl, b64.encode(&img.data))
-            }
-        };
-        Upload { ctrl, data, pos: 0 }
-    }
-
-    fn write_chunks(&self, out: &mut Vec<u8>, ctrl: &str, data: &[u8]) {
-        const CHUNK: usize = 4096;
-        if data.is_empty() {
-            self.push(out, &format!("\x1b_G{ctrl};\x1b\\"));
-            return;
-        }
+        });
         // tmux resets the terminal's modes around every passthrough sequence,
         // mouse reporting included (the pointer flickers between arrow and
         // I-beam), so many chunks share one, kept well under tmux's input
         // buffer limit (1 MiB).
-        let mut batch = String::new();
-        let n = data.len().div_ceil(CHUNK);
-        for (i, c) in data.chunks(CHUNK).enumerate() {
-            let m = if i + 1 < n { 1 } else { 0 };
-            let head = if i == 0 {
-                format!("{ctrl},m={m}")
-            } else {
-                format!("m={m},q=2")
-            };
-            // chunks are ASCII base64
-            let body = std::str::from_utf8(c).unwrap_or("");
-            let esc = format!("\x1b_G{head};{body}\x1b\\");
-            if !self.tmux {
-                out.extend_from_slice(esc.as_bytes());
-                continue;
-            }
-            batch.push_str(&esc);
-            let full = if self.network {
-                REMOTE_BATCH
-            } else {
-                TMUX_BATCH
-            };
-            if batch.len() >= full || m == 0 {
-                out.extend_from_slice(tmux_wrap_arrow(&batch).as_bytes());
-                batch.clear();
-            }
-        }
+        let batch = if self.network {
+            REMOTE_BATCH
+        } else {
+            TMUX_BATCH
+        };
+        let mut upload = Upload::new(img, keys, compression);
+        while !upload.write(self, out, batch) {}
+    }
+
+    /// Make the terminal show image `id` in a grid of placeholder cells. Sent
+    /// again, it also makes the terminal redraw them.
+    pub fn place(&self, out: &mut Vec<u8>, id: u32, cols: u32, rows: u32) {
+        self.cmd(out, &format!("a=p,U=1,i={id},p=1,c={cols},r={rows},q=2"));
     }
 
     /// Start an update of placements and placeholder cells that must appear
@@ -383,6 +336,12 @@ impl Kitty {
     }
 }
 
+/// Control keys for uncompressed pixels.
+fn raw_keys(img: &Raster, keys: &str) -> String {
+    let f = if img.ch == 4 { 32 } else { 24 };
+    format!("{keys},q=2,f={f},s={},v={}", img.w, img.h)
+}
+
 /// An encoded image on its way to the terminal.
 pub struct Upload {
     ctrl: String,
@@ -391,6 +350,19 @@ pub struct Upload {
 }
 
 impl Upload {
+    /// Encode as PNG if `compression` is given and it saves anything.
+    pub fn new(img: &Raster, keys: &str, compression: Option<CompressionType>) -> Upload {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let png = compression
+            .and_then(|c| encode_png(img, c))
+            .filter(|p| p.len() < img.data.len());
+        let (ctrl, data) = match png {
+            Some(png) => (format!("{keys},q=2,f=100"), b64.encode(png)),
+            None => (raw_keys(img, keys), b64.encode(&img.data)),
+        };
+        Upload { ctrl, data, pos: 0 }
+    }
+
     pub fn len(&self) -> usize {
         self.data.len()
     }
@@ -400,21 +372,26 @@ impl Upload {
         self.data.len() - self.pos
     }
 
-    /// Append about `bytes` more as image `id`; true once all of it is out.
-    /// Text may be written in between, but no other graphics command.
-    pub fn write(&mut self, k: &Kitty, out: &mut Vec<u8>, id: u32, bytes: usize) -> bool {
+    /// Append about `bytes` more; true once all of it is out. Text may be
+    /// written in between, but no other graphics command.
+    pub fn write(&mut self, k: &Kitty, out: &mut Vec<u8>, bytes: usize) -> bool {
         const CHUNK: usize = 4096;
-        let stop = self.pos + bytes.min(TMUX_BATCH);
+        let bytes = bytes.min(TMUX_BATCH);
+        let stop = (self.pos + bytes).min(self.data.len());
         let mut esc = String::with_capacity(bytes + 1024);
-        while self.pos < stop && self.pos < self.data.len() {
+        loop {
             let end = (self.pos + CHUNK).min(self.data.len());
             let m = u8::from(end < self.data.len());
-            esc.push_str("\x1b_G");
+            let body = &self.data[self.pos..end];
             if self.pos == 0 {
-                esc.push_str(&format!("{},i={id},", self.ctrl));
+                esc.push_str(&format!("\x1b_G{},m={m};{body}\x1b\\", self.ctrl));
+            } else {
+                esc.push_str(&format!("\x1b_Gm={m},q=2;{body}\x1b\\"));
             }
-            esc.push_str(&format!("m={m},q=2;{}\x1b\\", &self.data[self.pos..end]));
             self.pos = end;
+            if self.pos >= stop {
+                break;
+            }
         }
         k.push(out, &esc);
         self.left() == 0

@@ -2766,20 +2766,24 @@ pub fn emojify(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn render(md: &str, width: usize) -> Vec<String> {
-        let theme = Theme::new(true);
-        let o = LayoutOpts {
+    fn opts(theme: &Theme, width: usize, graphics: bool) -> LayoutOpts<'_> {
+        LayoutOpts {
             width,
             fg: Rgb(255, 255, 255),
             cell: (10.0, 20.0),
-            theme: &theme,
+            theme,
             text_sizing: false,
-            graphics: false,
+            graphics,
             offline: true,
             wait: true,
             remote_scroll: false,
             max_img_h: 400.0,
-        };
+        }
+    }
+
+    fn render(md: &str, width: usize) -> Vec<String> {
+        let theme = Theme::new(true);
+        let o = opts(&theme, width, false);
         let mut m = Markdown::new(md.to_string(), Base::Dir(".".into()));
         let doc = m.layout(&o);
         (0..doc.rows.len()).map(|i| doc.plain(i)).collect()
@@ -2878,18 +2882,7 @@ mod tests {
     #[test]
     fn links_within_the_document() {
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 40,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: false,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 40, false);
         let md = "go [there](#the-code--more) or [web](https://a.io)[^n]\n\n# The `code` & :rocket: More!\n\n# Same\n\n# Same\n\n<a name=\"Old\"></a>\n\n# Ünï\n\n[^n]: note\n";
         let doc = Markdown::new(md.into(), Base::Dir(".".into())).layout(&o);
         let row = |text: &str| (0..doc.rows.len()).rposition(|i| doc.plain(i).contains(text));
@@ -2915,18 +2908,7 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="50"><rect width="60" height="50" fill="red"/></svg>"#;
         std::fs::write(dir.join("p.svg"), svg).unwrap();
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 60,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: true,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 60, true);
         let md = "[![a](p.svg)](https://a.io) [![b](p.svg)](https://b.io) ![c](p.svg)\n";
         let doc = Markdown::new(md.into(), Base::Dir(dir.clone())).layout(&o);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3065,18 +3047,7 @@ mod tests {
         let md = "<picture>\n<source media=\"(prefers-color-scheme: light)\" srcset=\"light.png\">\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 1x, dark2.png 2x\">\n<img src=\"fallback.png\">\n</picture>\n\n<img src=\"after.png\">\n";
         for (dark, want) in [(true, "dark.png"), (false, "light.png")] {
             let theme = Theme::new(dark);
-            let o = LayoutOpts {
-                width: 40,
-                fg: Rgb(255, 255, 255),
-                cell: (10.0, 20.0),
-                theme: &theme,
-                text_sizing: false,
-                graphics: true,
-                offline: true,
-                wait: true,
-                remote_scroll: false,
-                max_img_h: 400.0,
-            };
+            let o = opts(&theme, 40, true);
             let (events, _) = parse(md);
             let found: Vec<String> = jobs(&events, &Base::Dir("/r".into()), &o)
                 .into_iter()
@@ -3089,18 +3060,7 @@ mod tests {
         }
         // an unclosed <picture> ends with its HTML block: later images keep their own src
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 40,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: true,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 40, true);
         let md = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"a.png\">\n\ntext\n\n<img src=\"logo.png\">\n";
         let (events, _) = parse(md);
         let found: Vec<String> = jobs(&events, &Base::Dir("/r".into()), &o)
@@ -3122,18 +3082,7 @@ mod tests {
         assert_eq!(rows, ["E = mc², H₂O, xⁿ⁺¹, 1ˢᵗ, b¹,² c†"]);
         // no superscript letters for it: plain text, but muted
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 40,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: false,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 40, false);
         let (mut assets, base) = (Assets::default(), Base::Dir(".".into()));
         let mut r = Renderer::new(&o, &mut assets, &base, HashMap::new());
         r.html("Ref<sup>[1]</sup>");
@@ -3235,18 +3184,7 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="505"><rect width="300" height="505" fill="red"/></svg>"#;
         std::fs::write(dir.join("p.svg"), svg).unwrap();
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 60,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: true,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 60, true);
         let md = "<img src=\"p.svg\" width=\"100%\">\n";
         let mut markdown = Markdown::new(md.into(), Base::Dir(dir.clone()));
         let doc = markdown.layout(&o);
@@ -3288,18 +3226,7 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="50"><rect width="60" height="50" fill="red"/></svg>"#;
         std::fs::write(dir.join("p.svg"), svg).unwrap();
         let theme = Theme::new(true);
-        let o = LayoutOpts {
-            width: 60,
-            fg: Rgb(255, 255, 255),
-            cell: (10.0, 20.0),
-            theme: &theme,
-            text_sizing: false,
-            graphics: true,
-            offline: true,
-            wait: true,
-            remote_scroll: false,
-            max_img_h: 400.0,
-        };
+        let o = opts(&theme, 60, true);
         let md = "| a | b |\n|---|---|\n| ![x](p.svg) | text |\n| cap ![x](p.svg) | ![m](missing.png) |\n";
         let doc = Markdown::new(md.into(), Base::Dir(dir.clone())).layout(&o);
         let _ = std::fs::remove_dir_all(&dir);

@@ -13,6 +13,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use image::codecs::png::CompressionType;
+
 use crate::app::Ctx;
 use crate::doc::{Doc, DocImage};
 use crate::kitty::{next_id, Upload, NUDGES, NUDGE_DELAY};
@@ -34,13 +36,8 @@ const LOOK_AHEAD: usize = 6;
 /// Base64 bytes per byte.
 const BASE64: f64 = 4.0 / 3.0;
 
+/// A version of a picture, encoded as image `id`.
 struct Encoded {
-    key: u32,
-    px: u64,
-    upload: Upload,
-}
-
-struct Current {
     key: u32,
     px: u64,
     id: u32,
@@ -51,9 +48,9 @@ pub struct Streamer {
     link: Link,
     tx: Sender<Encoded>,
     rx: Receiver<Encoded>,
-    encoding: Option<(u32, u64)>,
+    encoding: bool,
     ready: Option<Encoded>,
-    current: Option<Current>,
+    current: Option<Encoded>,
     /// Transfer that was cut off while tmux dropped graphics.
     cut_off: Option<u32>,
     /// Images to free, and from when on.
@@ -146,7 +143,7 @@ fn pick(
 }
 
 /// The version of `raster` with about `px` pixels, ready to be sent.
-fn encode(ctx: &Ctx, raster: &Arc<Raster>, px: u64, (cols, rows): (u32, u32)) -> Upload {
+fn encode(ctx: &Ctx, raster: &Arc<Raster>, id: u32, px: u64, (cols, rows): (u32, u32)) -> Upload {
     let full = raster.w as u64 * raster.h as u64;
     let photo = raster.ch == 3;
     let mut small;
@@ -171,8 +168,8 @@ fn encode(ctx: &Ctx, raster: &Arc<Raster>, px: u64, (cols, rows): (u32, u32)) ->
         round_colours(&mut small, 4);
         img = &small;
     }
-    ctx.kitty
-        .upload(img, &format!("a=T,U=1,p=1,c={cols},r={rows}"))
+    let keys = format!("a=T,U=1,p=1,c={cols},r={rows},i={id}");
+    Upload::new(img, &keys, Some(CompressionType::Level(3)))
 }
 
 /// End the unfinished transfer of image `id`: its data is incomplete, so the
@@ -194,7 +191,7 @@ impl Streamer {
             link: Link::new(k.tmux),
             tx,
             rx,
-            encoding: None,
+            encoding: false,
             ready: None,
             current: None,
             cut_off: None,
@@ -233,7 +230,7 @@ impl Streamer {
 
     /// How long the pager may sleep before the next `step`.
     pub fn timeout(&self) -> Option<Duration> {
-        if self.pending || self.current.is_some() || self.encoding.is_some() {
+        if self.pending || self.current.is_some() || self.encoding {
             return Some(Duration::from_millis(5));
         }
         let now = Instant::now();
@@ -273,7 +270,7 @@ impl Streamer {
         let mut out = Vec::new();
         let mut changed = false;
         while let Ok(e) = self.rx.try_recv() {
-            self.encoding = None;
+            self.encoding = false;
             if let Some(im) = doc.images.iter_mut().find(|im| im.key == e.key) {
                 im.cost = Some(e.upload.len() as f64 / BASE64 / e.px as f64);
             }
@@ -351,13 +348,18 @@ impl Streamer {
             if self.ready.as_ref().is_some_and(|e| !fits(e.key, e.px)) {
                 self.ready = None;
             }
-            if self.ready.is_none() && self.encoding.is_none() {
-                self.encoding = Some((im.key, px));
+            if self.ready.is_none() && !self.encoding {
+                self.encoding = true;
                 let (ctx, tx, raster) = (ctx.clone(), self.tx.clone(), im.raster.clone());
-                let (key, cells) = (im.key, (im.cols, im.rows));
+                let (key, id, cells) = (im.key, next_id(), (im.cols, im.rows));
                 std::thread::spawn(move || {
-                    let upload = encode(&ctx, &raster, px, cells);
-                    let _ = tx.send(Encoded { key, px, upload });
+                    let upload = encode(&ctx, &raster, id, px, cells);
+                    let _ = tx.send(Encoded {
+                        key,
+                        px,
+                        id,
+                        upload,
+                    });
                 });
             }
             if self.current.is_none() {
@@ -369,12 +371,7 @@ impl Streamer {
                         e.upload.len(),
                         rate / 1e3
                     ));
-                    self.current = Some(Current {
-                        key: e.key,
-                        px: e.px,
-                        id: next_id(),
-                        upload: e.upload,
-                    });
+                    self.current = Some(e);
                 }
             }
         }
@@ -383,7 +380,7 @@ impl Streamer {
             let c = self.current.as_mut().unwrap();
             // about 25 ms worth of data
             let piece = (rate * 0.025).clamp(4e3, 256e3) as usize;
-            if c.upload.write(&ctx.kitty, &mut out, c.id, piece) {
+            if c.upload.write(&ctx.kitty, &mut out, piece) {
                 let c = self.current.take().unwrap();
                 if let Some(im) = doc.images.iter_mut().find(|im| im.key == c.key) {
                     if im.sent {
@@ -418,8 +415,7 @@ impl Streamer {
             let Some(im) = doc.images.iter().find(|im| im.sent && im.id == *id) else {
                 return false;
             };
-            let keys = format!("a=p,U=1,i={id},p=1,c={},r={},q=2", im.cols, im.rows);
-            ctx.kitty.cmd(out, &keys);
+            ctx.kitty.place(out, *id, im.cols, im.rows);
             *due = now + NUDGE_DELAY * 3;
             *n -= 1;
             *n > 0
