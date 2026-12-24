@@ -13,7 +13,7 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 use crate::app::{is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS};
 use crate::diacritics::DIACRITICS;
 use crate::kitty::{next_id, placeholder_row_at, Z_BELOW_BG};
-use crate::raster::{render_svg, resize, resize_region, Filter, Picture, Raster};
+use crate::raster::{render_svg, resize, resize_region, round_colours, Filter, Picture, Raster};
 use crate::term::WinSize;
 use crate::ui::{help_screen, hint_bar, status_bar};
 
@@ -997,7 +997,7 @@ impl<'a> Viewer<'a> {
         };
         if compact_preview(self.ctx, &self.pic, z) {
             if let Cow::Owned(img) = &mut raster {
-                round_preview_colours(img);
+                round_colours(img, 4);
             }
         }
         let (rw, rh) = (raster.w, raster.h);
@@ -1538,17 +1538,6 @@ fn compact_preview(ctx: &Ctx, pic: &Picture, zoom: f64) -> bool {
         && !pic.is_animated()
 }
 
-/// Round RGB to the nearest multiple of four for more repetitive PNG
-/// residuals. Preserve alpha and both endpoints, with at most two levels
-/// of error per channel. Only called on disposable resized buffers.
-fn round_preview_colours(img: &mut Raster) {
-    for pixel in img.data.chunks_exact_mut(img.ch as usize) {
-        for c in &mut pixel[..3] {
-            *c = if *c >= 254 { 255 } else { (*c + 2) & !3 };
-        }
-    }
-}
-
 /// Print an image inline (like `kitty +kitten icat`), fitted into `ws`.
 pub fn print_inline(ctx: &Ctx, pic: &Picture, ws: WinSize, upscale: bool) {
     let (cw, ch) = ws.cell();
@@ -1564,7 +1553,7 @@ pub fn print_inline(ctx: &Ctx, pic: &Picture, ws: WinSize, upscale: bool) {
     );
     let mut raster = pic.render(dw, dh);
     if compact_preview(ctx, pic, z) {
-        round_preview_colours(&mut raster);
+        round_colours(&mut raster, 4);
     }
     let cols = (dw as f64 / cw).ceil().max(1.0) as u32;
     let rows = (dh as f64 / ch).ceil().max(1.0) as u32;
@@ -1617,7 +1606,7 @@ mod tests {
                 ch,
                 data: (0..=255).flat_map(|v| vec![v; ch as usize]).collect(),
             };
-            super::round_preview_colours(&mut img);
+            crate::raster::round_colours(&mut img, 4);
             for (v, pixel) in img.data.chunks_exact(ch as usize).enumerate() {
                 for &c in &pixel[..3] {
                     assert!(c.abs_diff(v as u8) <= 2);

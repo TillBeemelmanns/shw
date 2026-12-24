@@ -10,6 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 use crate::app::{doc_mouse, is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS, MOUSE_TO_APP};
 use crate::doc::{render_text, Doc, DocImage, Row};
 use crate::kitty::placeholder_row;
+use crate::stream::Streamer;
 use crate::term::WinSize;
 use crate::ui::{
     help_screen, hint_bar, set_theme_override, status_bar, theme_override, write_spans, Span,
@@ -69,10 +70,16 @@ const HINTS: &[(&str, &str)] = &[
     ("t", "theme"),
     ("Tab", "next file"),
 ];
+/// Longest time a change waits for a congested connection.
+const MAX_HOLD: Duration = Duration::from_millis(300);
 const EDIT_HINT: (&str, &str) = ("e", "edit");
 
 /// Free every image the terminal holds for this document.
-fn free_images(ctx: &Ctx, doc: &mut Doc, out: &mut Vec<u8>) {
+fn free_images(ctx: &Ctx, doc: &mut Doc, st: &mut State, out: &mut Vec<u8>) {
+    if let Some(s) = &mut st.stream {
+        s.clear(ctx, doc, out);
+        return;
+    }
     for im in &mut doc.images {
         if im.sent {
             ctx.kitty.delete(out, im.id);
@@ -96,33 +103,19 @@ fn send_image(ctx: &Ctx, out: &mut Vec<u8>, im: &mut DocImage) {
     im.sent = true;
 }
 
-/// Show the image from its row `row` on, at screen row `r` (0-based) of a
+/// Place the image from its row `row` on at screen row `r` (0-based) of a
 /// view with left margin `m`, cropped to the `room` rows left on screen.
 fn place_image(
     ctx: &Ctx,
     out: &mut Vec<u8>,
-    im: &mut DocImage,
+    im: &DocImage,
     (r, m): (usize, usize),
     row: u32,
     room: usize,
     ch: f64,
 ) {
-    send_image(ctx, out, im);
     let col = im.col as usize + m + 1;
     let vis_rows = (im.rows - row).min(room as u32);
-    if ctx.kitty.placeholders {
-        // Transparent pixels show the cells' background: paint the page
-        // colour of a theme that differs from the terminal's, or they show
-        // the terminal's own background (e.g. black under a bright page).
-        if let Some((_, bg)) = ctx.theme.page {
-            out.extend_from_slice(format!("\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2).as_bytes());
-        }
-        for k in 0..vis_rows {
-            let cells = placeholder_row(im.id, row + k, im.cols);
-            out.extend_from_slice(format!("\x1b[{};{col}H{cells}", r + k as usize + 1).as_bytes());
-        }
-        return;
-    }
     let y = ((row as f64 * ch).round() as u32).min(im.raster.h.saturating_sub(1));
     let y_end = (((row + vis_rows) as f64) * ch)
         .round()
@@ -142,13 +135,44 @@ fn place_image(
     }
 }
 
+/// Append row `row` of an image as placeholder cells. Until the picture has
+/// arrived, its text (headings) or a blank area stands in for it.
+fn image_cells(ctx: &Ctx, line: &mut String, im: &DocImage, row: u32, m: usize) {
+    line.push_str(&format!("\x1b[{}G", im.col as usize + m + 1));
+    if im.sent {
+        // Transparent pixels show the cells' background: paint the page
+        // colour of a theme that differs from the terminal's, or they show
+        // the terminal's own background (e.g. black under a bright page).
+        if let Some((_, bg)) = ctx.theme.page {
+            line.push_str(&format!("\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2));
+        }
+        line.push_str(&placeholder_row(im.id, row, im.cols));
+        line.push_str("\x1b[0m");
+        return;
+    }
+    let style = |bg| Style {
+        bold: true,
+        bg,
+        ..Default::default()
+    };
+    let span = if !im.alt.is_empty() && row == im.rows / 2 {
+        Span::new(crate::ui::truncate(&im.alt, im.cols as usize), style(None))
+    } else if im.alt.is_empty() && im.raster.ch == 3 && !im.overlay {
+        let area = " ".repeat(im.cols as usize);
+        Span::new(area, style(Some(ctx.theme.bar_bg)))
+    } else {
+        return;
+    };
+    write_spans(line, &[span], 1, None, ctx.theme.page);
+}
+
 /// When the next frame of an animated picture on screen is due (now for one
 /// that just appeared and still needs its timing started).
-fn next_frame_due(doc: &Doc) -> Option<Instant> {
+fn next_frame_due(doc: &Doc, streamed: bool) -> Option<Instant> {
     let now = Instant::now();
     doc.images
         .iter()
-        .filter(|im| im.sent)
+        .filter(|im| im.sent && !(streamed && im.shown == 0))
         .filter_map(|im| Some(im.anim.as_ref()?.due.unwrap_or(now)))
         .min()
 }
@@ -164,7 +188,8 @@ fn advance_animations(ctx: &Ctx, doc: &mut Doc, st: &mut State) -> bool {
         let Some(a) = &mut im.anim else {
             continue;
         };
-        if !im.sent {
+        // a streamed frame has to arrive before the next one
+        if !im.sent || (st.stream.is_some() && im.shown == 0) {
             a.due = None;
             continue;
         }
@@ -179,6 +204,11 @@ fn advance_animations(ctx: &Ctx, doc: &mut Doc, st: &mut State) -> bool {
         // do not race to catch up after a stall
         a.due = Some(due.max(now - Duration::from_millis(200)) + delay(a));
         im.raster = Arc::new(a.pic.render_frame(a.frame, a.w, a.h));
+        if st.stream.is_some() {
+            // stays until the new frame has been sent
+            im.shown = 0;
+            continue;
+        }
         ctx.kitty.delete(&mut st.stale, im.id);
         im.sent = false;
         changed = true;
@@ -186,15 +216,17 @@ fn advance_animations(ctx: &Ctx, doc: &mut Doc, st: &mut State) -> bool {
     changed
 }
 
-/// Carry static uploads through background image arrivals and resizes.
+/// Carry static uploads through background image arrivals and resizes, for
+/// the pictures on screen or, when they are streamed, all of them.
 /// Match the actual pixels as well as the cell geometry. The Markdown
 /// renderer shares whole rasters but rebuilds strips on each layout.
-fn reuse_uploads(old: &mut Doc, new: &mut Doc, top: usize, view: usize) {
+fn reuse_uploads(old: &mut Doc, new: &mut Doc, rows: std::ops::Range<usize>) {
     for im in new.images.iter_mut().filter(|im| {
-        im.anim.is_none() && im.start < top + view && im.start + im.rows as usize > top
+        im.anim.is_none() && im.start < rows.end && im.start + im.rows as usize > rows.start
     }) {
         if let Some(prev) = old.images.iter_mut().find(|p| {
-            p.sent
+            p.key != 0
+                && (p.sent || rows.end == usize::MAX)
                 && p.anim.is_none()
                 && (p.cols, p.rows) == (im.cols, im.rows)
                 && (Arc::ptr_eq(&p.raster, &im.raster)
@@ -203,9 +235,9 @@ fn reuse_uploads(old: &mut Doc, new: &mut Doc, top: usize, view: usize) {
                         && p.raster.ch == im.raster.ch
                         && p.raster.data == im.raster.data))
         }) {
-            im.id = prev.id;
-            im.sent = true;
-            prev.sent = false;
+            (im.id, im.key, im.sent) = (prev.id, prev.key, prev.sent);
+            (im.shown, im.at, im.cost) = (prev.shown, prev.at, prev.cost);
+            (prev.sent, prev.key) = (false, 0);
         }
     }
 }
@@ -221,15 +253,44 @@ fn relayout(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State, ws: 
         None => (fraction * next.rows.len() as f64) as usize,
     }
     .min(next.rows.len().saturating_sub(view));
-    if ctx.kitty.network && ctx.kitty.inline() {
-        reuse_uploads(doc, &mut next, st.top, view);
+    if let Some(s) = &mut st.stream {
+        reuse_uploads(doc, &mut next, 0..usize::MAX);
+        for im in doc.images.iter().filter(|im| im.sent) {
+            s.retire(im.id);
+        }
+        *doc = next;
+        return;
     }
-    free_images(ctx, doc, &mut st.stale);
+    if ctx.kitty.network && ctx.kitty.inline() {
+        reuse_uploads(doc, &mut next, st.top..st.top + view);
+    }
+    let mut out = std::mem::take(&mut st.stale);
+    free_images(ctx, doc, st, &mut out);
+    st.stale = out;
     *doc = next;
+}
+
+/// What the screen shows, so that a draw sends only what changed.
+#[derive(Default)]
+struct Shown {
+    /// First document row on screen.
+    top: usize,
+    /// The rows as they were written; `None` if unknown.
+    rows: Vec<Option<String>>,
+    /// How rows were cleared: changes with the page colour.
+    clear: String,
+    status: String,
+    hints: String,
+    /// It has pictures placed over the cells or double-height text, which
+    /// can't be scrolled and redrawn row by row.
+    fixed: bool,
 }
 
 struct State {
     top: usize,
+    shown: Shown,
+    /// Sends the pictures in the background (over ssh).
+    stream: Option<Streamer>,
     search: Option<String>,
     input: Option<String>,
     message: Option<String>,
@@ -269,6 +330,10 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
     if let Some(dark) = theme_override() {
         ctx.theme = Theme::for_bg(dark, ctx.caps.dark);
     }
+    // Over ssh, pictures can only be sent in the background with placeholders.
+    if ctx.kitty.network && ctx.kitty.inline() && ctx.caps.placeholders {
+        ctx.kitty.placeholders = true;
+    }
     let ctx = &mut ctx;
     // Native text selection: the terminal handles the mouse in documents
     // (except the wheel inside tmux, see `doc_mouse`).
@@ -278,6 +343,8 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
     let mut first_draw = true;
     let mut st = State {
         top: 0,
+        shown: Shown::default(),
+        stream: Streamer::new(ctx),
         search: None,
         input: None,
         message: None,
@@ -287,12 +354,22 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
         back: Vec::new(),
     };
     let mut dirty = true;
+    let mut drawn = Instant::now();
     let nav = loop {
         let view = ws.rows.saturating_sub(CHROME_ROWS).max(1) as usize;
         let max_top = doc.rows.len().saturating_sub(view);
         st.top = st.top.min(max_top);
-        if dirty {
+        // On a congested connection, skip states instead of queueing them.
+        let held = dirty
+            && !first_draw
+            && drawn.elapsed() < MAX_HOLD
+            && st.stream.as_mut().is_some_and(Streamer::congested);
+        if dirty && !held {
+            if let Some(s) = st.stream.as_mut().filter(|_| st.top != st.shown.top) {
+                s.scrolled();
+            }
             draw(ctx, &mut doc, &mut st, ws, src, pos);
+            drawn = Instant::now();
             if std::mem::take(&mut first_draw) {
                 crate::app::trace("first frame drawn");
             }
@@ -303,7 +380,17 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
             0 => Duration::from_secs(3600),
             _ => Duration::from_millis(40),
         };
-        if let Some(due) = next_frame_due(&doc) {
+        if held {
+            timeout = Duration::from_millis(5);
+        } else if let Some(s) = st.stream.as_mut().filter(|_| !st.help) {
+            dirty |= s.step(ctx, &mut doc, st.top, view);
+            if dirty {
+                timeout = Duration::ZERO;
+            } else if let Some(t) = s.timeout() {
+                timeout = timeout.min(t);
+            }
+        }
+        if let Some(due) = next_frame_due(&doc, st.stream.is_some()) {
             timeout = timeout.min(due.saturating_duration_since(Instant::now()));
         }
         let evs = read_events(timeout)?;
@@ -349,6 +436,7 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
             st.message = None;
             match ev {
                 Event::Resize(..) => {
+                    st.shown = Shown::default();
                     ws = ctx.size();
                     relayout(ctx, src, &mut doc, &mut st, ws);
                 }
@@ -444,7 +532,7 @@ pub fn run(ctx: &Ctx, src: &mut dyn Source, pos: (usize, usize)) -> Result<Nav> 
         }
     };
     let mut out = std::mem::take(&mut st.stale);
-    free_images(ctx, &mut doc, &mut out);
+    free_images(ctx, &mut doc, &mut st, &mut out);
     if nav == Nav::Quit {
         out.extend_from_slice(b"\x1b[0m\x1b[2J");
     } else {
@@ -466,7 +554,8 @@ fn edit(ctx: &Ctx, src: &mut dyn Source, doc: &mut Doc, st: &mut State) -> Strin
     // Free the images first: the editor usually takes the alternate screen
     // too, and the pictures would stay on top of it.
     let mut out = std::mem::take(&mut st.stale);
-    free_images(ctx, doc, &mut out);
+    free_images(ctx, doc, st, &mut out);
+    st.shown = Shown::default();
     out.extend_from_slice(b"\x1b[0m\x1b[2J");
     out.extend_from_slice(MOUSE_TO_APP);
     ctx.write(&out);
@@ -536,7 +625,8 @@ fn draw(
     out.append(&mut st.stale);
     if st.help {
         // the help screen clears the display: drop images, they are re-sent afterwards
-        free_images(ctx, doc, &mut out);
+        free_images(ctx, doc, st, &mut out);
+        st.shown = Shown::default();
         out.extend_from_slice(
             help_screen(t, ws.cols, ws.rows, "shw — document viewer", HELP).as_bytes(),
         );
@@ -545,98 +635,117 @@ fn draw(
         return;
     }
 
-    // Virtual placements remain valid without visible placeholder cells.
-    // Keep one screen on either side for reverse scrolling over SSH. Direct
-    // placements must be deleted when hidden (Ghostty can free their data).
+    let cells = ctx.kitty.placeholders;
     let (top, bottom) = (st.top, st.top + view);
-    for im in &mut doc.images {
-        let margin = if ctx.kitty.network && ctx.kitty.placeholders && im.anim.is_none() {
-            view
-        } else {
-            0
-        };
-        let keep =
-            im.start < bottom + margin && im.start + im.rows as usize > top.saturating_sub(margin);
-        if im.sent && !keep {
-            ctx.kitty.delete(&mut out, im.id);
-            im.sent = false;
+    let on_screen = |im: &DocImage| im.start < bottom && im.start + im.rows as usize > top;
+    if st.stream.is_none() {
+        // Direct placements must be deleted when hidden (Ghostty can free
+        // their data).
+        for im in &mut doc.images {
+            if im.sent && !on_screen(im) {
+                ctx.kitty.delete(&mut out, im.id);
+                im.sent = false;
+            }
         }
-    }
-
-    // Upload pictures before clearing anything, so the screen is not left
-    // empty while their pixels are on the way.
-    for im in &mut doc.images {
-        if im.start < bottom && im.start + im.rows as usize > top {
+        // Upload pictures before changing anything, so the screen is not left
+        // empty while their pixels are on the way.
+        for im in doc.images.iter_mut().filter(|im| on_screen(im)) {
             send_image(ctx, &mut out, im);
         }
     }
 
-    // Clear the text area line by line (never ED 2: some terminals drop image
-    // data on a full clear). All lines are cleared before drawing so that
-    // double-height text is not erased by the next line's clear.
-    let clear_sgr = match page {
+    let clear = match page {
         Some((fg, bg)) => format!(
-            "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+            "\x1b[38;2;{};{};{};48;2;{};{};{}m\x1b[2K",
             fg.0, fg.1, fg.2, bg.0, bg.1, bg.2
         ),
-        None => String::new(),
+        None => "\x1b[2K".to_string(),
     };
-    for r in 0..view {
-        out.extend_from_slice(format!("\x1b[{};1H{clear_sgr}\x1b[2K", r + 1).as_bytes());
-    }
-    out.extend_from_slice(b"\x1b[0m");
 
+    // Compose the rows, without their position on screen.
     let hl = st.search.as_deref().map(|q| (q, t.search_bg));
-    let mut line = String::new();
-    for r in 0..view {
-        let i = st.top + r;
-        if i >= doc.rows.len() {
-            break;
-        }
-        line.clear();
-        match &doc.rows[i] {
-            Row::Text { spans, fill, scale } => {
-                if *scale > 1 && r + 1 >= view {
+    let mut fixed = false;
+    let mut placed: Vec<(usize, usize, u32)> = Vec::new(); // image, screen row, its row
+    let mut rows: Vec<String> = vec![String::new(); view];
+    for (r, line) in rows.iter_mut().enumerate() {
+        let i = top + r;
+        line.push_str(&format!("\x1b[{}G", m + 1));
+        match doc.rows.get(i) {
+            Some(Row::Text { spans, fill, scale }) => {
+                fixed |= *scale > 1;
+                if *scale == 1 || r + 1 < view {
+                    render_text(line, spans, *fill, *scale, width, hl, page);
+                }
+            }
+            Some(Row::Image { img, row, prefix }) => {
+                write_spans(line, prefix, 1, None, page);
+                if cells {
+                    image_cells(ctx, line, &doc.images[*img], *row, m);
                     continue;
                 }
-                line.push_str(&format!("\x1b[{};{}H", r + 1, m + 1));
-                render_text(&mut line, spans, *fill, *scale, width, hl, page);
-                out.extend_from_slice(line.as_bytes());
-            }
-            Row::Cont => {}
-            Row::Image { img, row, prefix } => {
-                let (img, row) = (*img, *row);
-                line.push_str(&format!("\x1b[{};{}H", r + 1, m + 1));
-                write_spans(&mut line, prefix, 1, None, page);
-                if !ctx.kitty.placeholders {
-                    // blank linked cells below the picture, for the terminal
-                    for l in doc.image_links.iter().filter(|l| l.rows.contains(&i)) {
-                        line.push_str(&format!("\x1b[{};{}H", r + 1, m + l.cols.start + 1));
-                        let style = Style {
-                            link: Some(l.link.clone()),
-                            ..Default::default()
-                        };
-                        let cells = Span::new(" ".repeat(l.cols.len()), style);
-                        write_spans(&mut line, &[cells], 1, None, page);
-                    }
+                // blank linked cells below the picture, for the terminal
+                for l in doc.image_links.iter().filter(|l| l.rows.contains(&i)) {
+                    line.push_str(&format!("\x1b[{}G", m + l.cols.start + 1));
+                    let style = Style {
+                        link: Some(l.link.clone()),
+                        ..Default::default()
+                    };
+                    let blank = Span::new(" ".repeat(l.cols.len()), style);
+                    write_spans(line, &[blank], 1, None, page);
                 }
-                out.extend_from_slice(line.as_bytes());
-                let im = &mut doc.images[img];
-                if i == im.start.max(st.top) {
-                    place_image(ctx, &mut out, im, (r, m), row, view - r, ch);
+                if i == doc.images[*img].start.max(top) {
+                    placed.push((*img, r, *row));
                 }
             }
+            Some(Row::Cont) => fixed = true,
+            None => {}
         }
     }
-
     // Overlays (checkboxes, pictures in table cells) are drawn over their text rows.
-    for im in doc.images.iter_mut().filter(|im| im.overlay) {
+    for (n, im) in doc.images.iter().enumerate() {
+        if !im.overlay || !on_screen(im) {
+            continue;
+        }
         let first = im.start.max(top);
-        if first < bottom && first < im.start + im.rows as usize {
-            let (r, row) = (first - top, (first - im.start) as u32);
-            place_image(ctx, &mut out, im, (r, m), row, view - r, ch);
+        if cells {
+            for i in first..bottom.min(im.start + im.rows as usize) {
+                image_cells(ctx, &mut rows[i - top], im, (i - im.start) as u32, m);
+            }
+        } else {
+            placed.push((n, first - top, (first - im.start) as u32));
         }
     }
+    fixed |= !placed.is_empty();
+
+    let shown = &mut st.shown;
+    if shown.clear != clear {
+        shown.rows.clear();
+    }
+    if fixed || shown.fixed || shown.rows.len() != view {
+        // Clear the text area line by line (never ED 2: some terminals drop
+        // image data on a full clear), all of it before drawing so that
+        // double-height text is not erased by the next line's clear.
+        for r in 0..view {
+            out.extend_from_slice(format!("\x1b[{};1H{clear}", r + 1).as_bytes());
+        }
+        for (r, line) in rows.iter().enumerate() {
+            out.extend_from_slice(format!("\x1b[0m\x1b[{};1H{line}", r + 1).as_bytes());
+        }
+        for (n, r, row) in placed {
+            place_image(ctx, &mut out, &doc.images[n], (r, m), row, view - r, ch);
+        }
+    } else {
+        scroll_shown(&mut out, shown, top, view);
+        for (r, line) in rows.iter().enumerate() {
+            if shown.rows[r].as_ref() != Some(line) {
+                out.extend_from_slice(format!("\x1b[{};1H{clear}\x1b[0m{line}", r + 1).as_bytes());
+            }
+        }
+    }
+    shown.clear = clear;
+    shown.top = top;
+    shown.fixed = fixed;
+    shown.rows = rows.into_iter().map(Some).collect();
 
     // status bar
     let total = doc.rows.len();
@@ -661,17 +770,45 @@ fn draw(
         (st.top + 1).min(total.max(1)),
         total
     );
-    out.extend_from_slice(
-        status_bar(t, ws.rows - 1, ws.cols, src.badge(), &left, &right).as_bytes(),
-    );
+    let status = status_bar(t, ws.rows - 1, ws.cols, src.badge(), &left, &right);
+    if status != st.shown.status {
+        out.extend_from_slice(status.as_bytes());
+        st.shown.status = status;
+    }
     let mut hints: Vec<(&str, &str)> = HINTS.to_vec();
     if src.path().is_some() {
         hints.insert(hints.len() - 1, EDIT_HINT);
     }
-    out.extend_from_slice(hint_bar(t, ws.rows, ws.cols, &hints).as_bytes());
+    let hints = hint_bar(t, ws.rows, ws.cols, &hints);
+    if hints != st.shown.hints {
+        out.extend_from_slice(hints.as_bytes());
+        st.shown.hints = hints;
+    }
     crate::app::replace_previous(ctx, &mut out);
     out.extend_from_slice(b"\x1b[?2026l");
     ctx.write(&out);
+    if let Some(s) = &mut st.stream {
+        s.wrote(out.len());
+    }
+}
+
+/// Let the terminal move the rows that stay on screen when it now starts at
+/// document row `top`.
+fn scroll_shown(out: &mut Vec<u8>, shown: &mut Shown, top: usize, view: usize) {
+    let by = top.abs_diff(shown.top);
+    if by == 0 || by >= view {
+        return;
+    }
+    let up = top > shown.top;
+    let op = if up { 'S' } else { 'T' };
+    out.extend_from_slice(format!("\x1b[1;{view}r\x1b[{by}{op}\x1b[r").as_bytes());
+    if up {
+        shown.rows.rotate_left(by);
+        shown.rows[view - by..].fill(None);
+    } else {
+        shown.rows.rotate_right(by);
+        shown.rows[..by].fill(None);
+    }
 }
 
 /// Print a document to stdout in the normal screen flow (no alternate screen).
@@ -772,6 +909,28 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_keeps_the_rows_on_screen() {
+        let row = |s: &str| Some(s.to_string());
+        let mut shown = Shown {
+            top: 5,
+            rows: vec![row("a"), row("b"), row("c")],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        scroll_shown(&mut out, &mut shown, 6, 3);
+        assert_eq!(out, b"\x1b[1;3r\x1b[1S\x1b[r");
+        assert_eq!(shown.rows, [row("b"), row("c"), None]);
+        shown.top = 6;
+        scroll_shown(&mut out, &mut shown, 4, 3);
+        assert_eq!(shown.rows, [None, None, row("b")]);
+        // nothing in common
+        out.clear();
+        shown.top = 4;
+        scroll_shown(&mut out, &mut shown, 9, 3);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn relayout_reuses_matching_visible_upload_only_once() {
         let mut old = Doc::default();
         add_image(&mut old, 1, 2);
@@ -785,7 +944,7 @@ mod tests {
         add_image(&mut new, 3, 2); // changed pixels
         add_image(&mut new, 1, 2);
         add_image(&mut new, 1, 2); // duplicate needs a distinct placement
-        reuse_uploads(&mut old, &mut new, 1, 4);
+        reuse_uploads(&mut old, &mut new, 1..5);
         assert_eq!(
             new.images.iter().map(|im| im.sent).collect::<Vec<_>>(),
             [false, false, false, true, false]

@@ -54,7 +54,7 @@ shw ~/Pictures         # browse a folder (n / p)
 - **Code / text** files with syntax highlighting and line numbers, and a hex view for binaries.
 - **Works everywhere kitty graphics work**: kitty, Ghostty, WezTerm and Konsole, **over ssh**, and inside **tmux**.
 - **Lower bandwidth over SSH**, with or without tmux. Pan back over a cached area without
-  uploading its pixels again. In Markdown, tall images load in strips as you scroll.
+  uploading its pixels again. In Markdown, pictures load in the background while you scroll.
 - **Scriptable**: `-i/--inline` prints straight into the terminal, like `icat`, which suits fzf previews,
   file managers and scripts. It reads from stdin and URLs, and opens GitHub links (`shw https://github.com/user/repo`
   shows the README).
@@ -231,9 +231,13 @@ pause. For still images filling the window below 400% zoom, shw can reuse sharp 
 at the same zoom and upload only newly exposed strips. At image edges or with fractional
 cell sizes, shw renders the visible crop again.
 
-**Markdown.** Interactive previews load tall images in short strips. When the layout changes,
-shw reuses images whose pixels and cell dimensions are unchanged. Inside tmux, shw also
-keeps nearby strips available for scrolling back.
+**Markdown.** Text shows at once and scrolls without waiting for pictures. Those load in the
+background: first in a reduced version, then sharp once you stop scrolling. shw loads previews
+a few screens ahead, cancels large transfers for pictures you have scrolled past, and keeps
+loaded pictures for scrolling back. Photos are rounded like downscaled images above, unless
+`--lossless` is set. To keep the connection responsive, shw reads the length of the ssh
+connection's send queue; this needs a Linux server, on others it assumes 2 MB/s. Outside tmux,
+background loading needs a terminal with Unicode placeholders (kitty, Ghostty).
 
 **Video.** The terminal scales up frames sent at up to 640×360 and 30 fps. shw holds back new
 frames while earlier ones are still on their way, and lowers the resolution to fit the

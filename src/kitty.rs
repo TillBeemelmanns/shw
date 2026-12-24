@@ -288,6 +288,21 @@ impl Kitty {
         self.write_chunks(out, &base, b64.encode(&img.data).as_bytes());
     }
 
+    /// Encode a still to be sent piece by piece. `keys` lacks the image id.
+    pub fn upload(&self, img: &Raster, keys: &str) -> Upload {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let png = encode_png(img, CompressionType::Level(3)).filter(|p| p.len() < img.data.len());
+        let (ctrl, data) = match png {
+            Some(png) => (format!("{keys},f=100"), b64.encode(png)),
+            None => {
+                let f = if img.ch == 4 { 32 } else { 24 };
+                let ctrl = format!("{keys},f={f},s={},v={}", img.w, img.h);
+                (ctrl, b64.encode(&img.data))
+            }
+        };
+        Upload { ctrl, data, pos: 0 }
+    }
+
     fn write_chunks(&self, out: &mut Vec<u8>, ctrl: &str, data: &[u8]) {
         const CHUNK: usize = 4096;
         if data.is_empty() {
@@ -352,6 +367,44 @@ impl Kitty {
     /// Delete an image and free its data.
     pub fn delete(&self, out: &mut Vec<u8>, id: u32) {
         self.cmd(out, &format!("a=d,d=I,i={id},q=2"));
+    }
+}
+
+/// An encoded image on its way to the terminal.
+pub struct Upload {
+    ctrl: String,
+    data: String,
+    pos: usize,
+}
+
+impl Upload {
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Bytes still to be sent.
+    pub fn left(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    /// Append about `bytes` more as image `id`; true once all of it is out.
+    /// Text may be written in between, but no other graphics command.
+    pub fn write(&mut self, k: &Kitty, out: &mut Vec<u8>, id: u32, bytes: usize) -> bool {
+        const CHUNK: usize = 4096;
+        let stop = self.pos + bytes.min(TMUX_BATCH);
+        let mut esc = String::with_capacity(bytes + 1024);
+        while self.pos < stop && self.pos < self.data.len() {
+            let end = (self.pos + CHUNK).min(self.data.len());
+            let m = u8::from(end < self.data.len());
+            esc.push_str("\x1b_G");
+            if self.pos == 0 {
+                esc.push_str(&format!("{},i={id},", self.ctrl));
+            }
+            esc.push_str(&format!("m={m},q=2;{}\x1b\\", &self.data[self.pos..end]));
+            self.pos = end;
+        }
+        k.push(out, &esc);
+        self.left() == 0
     }
 }
 

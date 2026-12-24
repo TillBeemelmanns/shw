@@ -1,0 +1,271 @@
+//! What the ssh connection to the terminal still has queued.
+//!
+//! ssh and tmux buffer megabytes, so writes succeed long before the data is
+//! through, and whatever is written next waits behind it. The kernel knows
+//! better: the send queue of the connection's TCP socket holds what the other
+//! side has not received yet. It is readable on Linux in /proc/net/tcp,
+//! without asking the terminal, whose answers would go astray inside tmux.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How often tmux is asked for its client and whether the pane is on screen.
+const ASK: Duration = Duration::from_millis(250);
+/// Speed assumed until measured, in bytes per second.
+const START_RATE: f64 = 500e3;
+/// Speed assumed where the send queue can't be read.
+const BLIND_RATE: f64 = 2e6;
+/// A queue shorter than this counts as drained.
+const DRAINED: u64 = 4096;
+/// Time for written data to pass through tmux and sshd into the queue.
+const SETTLE: Duration = Duration::from_millis(4);
+
+/// Local and remote port of the ssh connection.
+type Ports = (u16, u16);
+
+/// From `SSH_CONNECTION`: "client-ip client-port server-ip server-port".
+fn parse_connection(s: &str) -> Option<Ports> {
+    let mut f = s.split_whitespace();
+    let remote = f.nth(1)?.parse().ok()?;
+    let local = f.nth(1)?.parse().ok()?;
+    Some((local, remote))
+}
+
+/// Send queue and congestion window (bytes) of a connection in the format of
+/// /proc/net/tcp.
+fn parse_queue(table: &str, (local, remote): Ports) -> Option<(u64, u64)> {
+    let port = |a: &str| u16::from_str_radix(a.rsplit(':').next()?, 16).ok();
+    table.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if port(f.get(1)?)? != local || port(f.get(2)?)? != remote || *f.get(3)? != "01" {
+            return None;
+        }
+        let queue = u64::from_str_radix(f.get(4)?.split(':').next()?, 16).ok()?;
+        let cwnd: u64 = f.get(15).and_then(|c| c.parse().ok()).unwrap_or(10);
+        Some((queue, cwnd * 1448))
+    })
+}
+
+fn read_queue(ports: Ports) -> Option<(u64, u64)> {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .find_map(|p| parse_queue(&std::fs::read_to_string(p).ok()?, ports))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Client {
+    ports: Option<Ports>,
+    /// tmux drops graphics of panes that are not on screen.
+    visible: bool,
+    /// When it became visible.
+    since: Option<Instant>,
+}
+
+/// Follows the tmux client in the background: it may detach, and attach again
+/// from elsewhere.
+struct Watch {
+    client: Arc<Mutex<Client>>,
+    /// Someone wants to know: otherwise tmux is left alone.
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+fn ask_tmux(pane: &str) -> Option<(Option<Ports>, bool)> {
+    let out = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{client_pid} \
+             #{?#{&&:#{window_active},#{session_attached}},#{?window_zoomed_flag,#{pane_active},1},0}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (pid, visible) = out.trim_end().rsplit_once(' ')?;
+    let ports = pid.trim().parse::<u32>().ok().and_then(|pid| {
+        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        env.split(|b| *b == 0)
+            .find_map(|v| v.strip_prefix(b"SSH_CONNECTION="))
+            .and_then(|v| parse_connection(std::str::from_utf8(v).ok()?))
+    });
+    Some((ports, visible == "1"))
+}
+
+impl Watch {
+    fn start(pane: String) -> Watch {
+        let w = Watch {
+            client: Arc::default(),
+            active: Arc::new(AtomicBool::new(true)),
+            stop: Arc::default(),
+        };
+        let (client, active, stop) = (w.client.clone(), w.active.clone(), w.stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if active.load(Ordering::Relaxed) {
+                    // a tmux that can't be asked is assumed to show the pane
+                    let (ports, visible) = ask_tmux(&pane).unwrap_or((None, true));
+                    let mut c = client.lock().unwrap();
+                    c.ports = ports;
+                    c.visible = visible;
+                    c.since = visible.then(|| c.since.unwrap_or_else(Instant::now));
+                }
+                std::thread::park_timeout(ASK);
+            }
+        });
+        w
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct Link {
+    ports: Option<Ports>,
+    watch: Option<Watch>,
+    /// Bytes per second the connection carries, as far as known.
+    rate: f64,
+    /// Measurement in progress: its start, the queue then, bytes sent since.
+    from: Instant,
+    queued: u64,
+    sent: u64,
+    last_write: Option<Instant>,
+}
+
+impl Link {
+    pub fn new(tmux: bool) -> Link {
+        let pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty());
+        // $TMUX is only set when tmux runs on this host
+        let pane = pane.filter(|_| tmux && std::env::var_os("TMUX").is_some());
+        let connection = std::env::var("SSH_CONNECTION").unwrap_or_default();
+        Link {
+            ports: parse_connection(&connection),
+            watch: pane.map(Watch::start),
+            rate: START_RATE,
+            from: Instant::now(),
+            queued: 0,
+            sent: 0,
+            last_write: None,
+        }
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Ask tmux about its client only while there is something to send.
+    pub fn set_active(&self, active: bool) {
+        if let Some(w) = &self.watch {
+            w.active.store(active, Ordering::Relaxed);
+        }
+    }
+
+    /// Since when graphics reach the terminal; `None` while tmux drops them.
+    pub fn visible_since(&self) -> Option<Instant> {
+        match &self.watch {
+            Some(w) => w.client.lock().unwrap().since,
+            None => Some(self.from),
+        }
+    }
+
+    fn queue(&self) -> Option<(u64, u64)> {
+        let ports = match &self.watch {
+            Some(w) => w.client.lock().unwrap().ports,
+            None => self.ports,
+        };
+        read_queue(ports?)
+    }
+
+    /// Note that `bytes` were written.
+    pub fn wrote(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if self.sent == 0 {
+            self.from = now;
+        }
+        self.sent += bytes as u64;
+        self.last_write = Some(now);
+    }
+
+    /// Whether more may be written without queueing for long. `busy`: the
+    /// user is scrolling, so keep the queue in front of the text short.
+    pub fn ready(&mut self, busy: bool) -> bool {
+        let now = Instant::now();
+        if self.last_write.is_some_and(|t| now - t < SETTLE) {
+            return false;
+        }
+        let Some((queue, window)) = self.queue() else {
+            self.rate = BLIND_RATE;
+            let due = self.from + Duration::from_secs_f64(self.sent as f64 / BLIND_RATE);
+            if due <= now {
+                self.sent = 0;
+            }
+            return due <= now + Duration::from_millis(50);
+        };
+        self.measure(queue, now);
+        let limit = if busy {
+            (self.rate * 0.04).max(10e3)
+        } else {
+            (self.rate * 0.12).max(24e3).min(window as f64 + 32e3)
+        };
+        (queue as f64) < limit
+    }
+
+    fn measure(&mut self, queue: u64, now: Instant) {
+        let took = (now - self.from).as_secs_f64();
+        if queue < DRAINED {
+            // it could have carried more: a lower bound
+            if self.sent > 32 * 1024 {
+                self.rate = self.rate.max(self.sent as f64 / took.max(1e-3));
+            }
+        } else if took > 0.2 && self.sent > 0 {
+            let through = (self.sent + self.queued).saturating_sub(queue);
+            self.rate = 0.5 * self.rate + 0.5 * (through as f64 / took);
+        } else {
+            return;
+        }
+        self.rate = self.rate.clamp(20e3, 200e6);
+        (self.from, self.queued, self.sent) = (now, queue, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_send_queue() {
+        assert_eq!(
+            parse_connection("10.0.0.2 61878 10.0.0.1 22"),
+            Some((22, 61878))
+        );
+        assert_eq!(parse_connection(""), None);
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n\
+   1: 0100000A:0016 0200000A:F1B6 01 00012000:00000000 01:00000014 00000000     0        0 2 4 0 24 4 31 20 18\n";
+        assert_eq!(parse_queue(table, (22, 61878)), Some((0x12000, 20 * 1448)));
+        assert_eq!(parse_queue(table, (22, 1)), None);
+    }
+
+    #[test]
+    fn measures_the_rate() {
+        let mut l = Link::new(false);
+        let t = Instant::now();
+        (l.from, l.sent) = (t, 300_000);
+        // 100 kB of 300 kB are still queued after a second
+        l.measure(100_000, t + Duration::from_secs(1));
+        assert_eq!(l.rate, 0.5 * START_RATE + 0.5 * 200e3);
+        // drained in 0.1 s: at least that fast
+        l.sent = 1_000_000;
+        l.measure(0, t + Duration::from_millis(1100));
+        assert!(l.rate > 9e6);
+    }
+}

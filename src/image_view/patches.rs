@@ -280,7 +280,7 @@ impl Viewer<'_> {
                 }
             }
             if compact_preview(self.ctx, &self.pic, z) {
-                round_preview_colours(&mut img);
+                crate::raster::round_colours(&mut img, 4);
             }
             k.transmit(&mut out, &img, &format!("a=t,i={id}"));
             let (cut, read) = write_interruptible(&out);

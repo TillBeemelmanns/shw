@@ -180,6 +180,22 @@ pub fn resize_region(
     }
 }
 
+/// Round RGB to the nearest multiple of `step` (a power of two) for more
+/// repetitive PNG residuals. Preserves alpha and both endpoints, with at most
+/// half a step of error per channel.
+pub fn round_colours(img: &mut Raster, step: u8) {
+    let half = step / 2;
+    for pixel in img.data.chunks_exact_mut(img.ch as usize) {
+        for c in &mut pixel[..3] {
+            *c = if *c >= 0u8.wrapping_sub(half) {
+                255
+            } else {
+                (*c + half) & !(step - 1)
+            };
+        }
+    }
+}
+
 /// Resize the whole raster.
 pub fn resize(src: &Raster, dw: u32, dh: u32) -> Raster {
     if src.w == dw && src.h == dh {
