@@ -11,7 +11,8 @@
 //! answers go to whichever pane is active when they arrive: after a switch to
 //! another window they would be typed into its shell. So there shw never asks
 //! the terminal. It watches the tty that tmux writes to instead: while the
-//! link can't keep up, tmux keeps that tty's buffer full.
+//! link can't keep up, tmux keeps that tty's buffer full. Better still, on
+//! Linux the send queue of the ssh connection tells how much is on its way.
 
 use std::collections::VecDeque;
 use std::process::{Command, Stdio};
@@ -22,13 +23,21 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use crate::kitty::{next_id, Kitty};
+use crate::link::Link;
 
 /// How much longer than a round trip the oldest frame may be unanswered
 /// before further frames wait.
 const QUEUE: Duration = Duration::from_millis(120);
 const MAX_IN_FLIGHT: usize = 6;
 /// Transfer time per frame that the resolution is adapted towards.
-const TARGET: f64 = 0.15;
+const TARGET: f64 = 0.1;
+/// Seconds of the connection a frame may take when its speed is known.
+const FRAME: f64 = 0.09;
+/// Size assumed for the first full frame.
+const FULL_BYTES: f64 = 250e3;
+/// Below this fraction of the pixels, coarser colours make up for some, and
+/// from the second one on they are not needed any more.
+const COARSE: (f64, f64) = (0.6, 0.97);
 /// Smallest fraction of the full frame's pixels.
 const MIN_AREA: f64 = 0.06;
 /// Fraction to start with: the first frames find out how fast the link is.
@@ -244,8 +253,28 @@ impl TmuxPace {
     }
 }
 
+/// Pacing from the ssh connection's send queue: the resolution follows from
+/// the speed measured and the size of the frames sent.
+struct LinkPace {
+    link: Link,
+    /// Bytes of a frame with all its pixels.
+    full: f64,
+}
+
+impl LinkPace {
+    fn area(&self) -> f64 {
+        (self.link.rate() * FRAME / self.full).clamp(MIN_AREA, 1.0)
+    }
+
+    fn frame(&mut self, bytes: usize, area: f64) {
+        self.full = 0.7 * self.full + 0.3 * bytes as f64 / area;
+        self.link.wrote(bytes);
+    }
+}
+
 enum Mode {
     Off,
+    Link(LinkPace),
     Query,
     Tmux(Gauge, TmuxPace),
 }
@@ -260,6 +289,7 @@ pub struct Pacer {
     last_frame: Option<Instant>,
     /// Fraction of the full frame's pixels that the link can carry.
     area: f64,
+    coarse: bool,
     /// A reply that is being received, as typed text.
     reply: Option<(String, Instant)>,
 }
@@ -274,7 +304,13 @@ impl Pacer {
             // other side of ssh can't be asked, and its terminal mustn't be.
             match std::env::var("TMUX_PANE") {
                 Ok(p) if !p.is_empty() && std::env::var_os("TMUX").is_some() => {
-                    Mode::Tmux(Gauge::start(p), TmuxPace::default())
+                    match Link::remote(k).filter(Link::measurable) {
+                        Some(link) => Mode::Link(LinkPace {
+                            link,
+                            full: FULL_BYTES,
+                        }),
+                        None => Mode::Tmux(Gauge::start(p), TmuxPace::default()),
+                    }
                 }
                 _ => Mode::Off,
             }
@@ -299,6 +335,7 @@ impl Pacer {
             last_probe: None,
             last_frame: None,
             area,
+            coarse: false,
             reply: None,
         }
     }
@@ -308,10 +345,23 @@ impl Pacer {
         self.area.sqrt()
     }
 
+    /// Whether to round the frame's colours, which halves its size.
+    pub fn coarse(&mut self) -> bool {
+        let below = if self.coarse { COARSE.1 } else { COARSE.0 };
+        self.coarse = self.area < below;
+        self.coarse
+    }
+
     /// Whether another frame may be sent now.
     pub fn ready(&mut self, now: Instant) -> bool {
         match &mut self.mode {
             Mode::Off => true,
+            Mode::Link(l) => {
+                let visible = l.link.visible_since().is_some();
+                let ready = visible && l.link.ready(true);
+                self.area = l.area();
+                ready
+            }
             Mode::Tmux(g, t) => {
                 if g.failed.load(Ordering::Relaxed) {
                     // tmux can't be asked: play unpaced
@@ -341,14 +391,20 @@ impl Pacer {
         }
     }
 
-    /// Called after a frame has been appended to `out` (`frame`), or when a
-    /// query alone is due. Outside tmux this appends a query to `out`.
-    pub fn probe(&mut self, k: &Kitty, out: &mut Vec<u8>, frame: bool, now: Instant) {
+    /// Called after a frame of `frame` bytes has been appended to `out`, or
+    /// when a query alone is due. Outside tmux this appends a query to `out`.
+    pub fn probe(&mut self, k: &Kitty, out: &mut Vec<u8>, frame: Option<usize>, now: Instant) {
         match &mut self.mode {
             Mode::Off => {}
+            Mode::Link(l) => {
+                if let Some(bytes) = frame {
+                    l.frame(bytes, self.area);
+                    self.last_frame = Some(now);
+                }
+            }
             Mode::Tmux(g, t) => {
-                if frame {
-                    t.frame(out.len() as u64);
+                if let Some(bytes) = frame {
+                    t.frame(bytes as u64);
                     g.sent.store(t.sent, Ordering::Relaxed);
                     self.last_frame = Some(now);
                 }
@@ -359,9 +415,13 @@ impl Pacer {
                 if self.sent.len() >= 256 {
                     self.sent.pop_front();
                 }
-                self.sent.push_back(Probe { id, at: now, frame });
+                self.sent.push_back(Probe {
+                    id,
+                    at: now,
+                    frame: frame.is_some(),
+                });
                 self.last_probe = Some(now);
-                if frame {
+                if frame.is_some() {
                     self.last_frame = Some(now);
                 }
             }
@@ -493,9 +553,9 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pacer::with_mode(Mode::Query);
         let mut out = Vec::new();
-        p.probe(&K, &mut out, false, t0);
+        p.probe(&K, &mut out, None, t0);
         answer(&mut p, t0 + ms(50));
-        p.probe(&K, &mut out, true, t0 + ms(60));
+        p.probe(&K, &mut out, Some(1000), t0 + ms(60));
         assert!(p.ready(t0 + ms(100)));
         assert!(!p.ready(t0 + ms(400)));
         assert!(p.retry_due(t0 + ms(2100)));
@@ -509,8 +569,8 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pacer::with_mode(Mode::Query);
         let mut out = Vec::new();
-        p.probe(&K, &mut out, true, t0);
-        p.probe(&K, &mut out, false, t0);
+        p.probe(&K, &mut out, Some(1000), t0);
+        p.probe(&K, &mut out, None, t0);
         let mut ev = reply(p.sent.back().unwrap().id);
         p.filter(&mut ev, t0);
         assert!(p.sent.is_empty());

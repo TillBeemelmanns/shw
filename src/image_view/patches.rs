@@ -283,7 +283,7 @@ impl Viewer<'_> {
                 crate::raster::round_colours(&mut img, 4);
             }
             k.transmit(&mut out, &img, &format!("a=t,i={id}"));
-            let (cut, read) = write_interruptible(&out);
+            let (cut, read) = write_interruptible(&out, self.link.as_mut());
             events.extend(read);
             out.clear();
             if cut {

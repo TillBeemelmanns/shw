@@ -12,7 +12,8 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 
 use crate::app::{is_quit, pos_label, read_events, Ctx, Nav, CHROME_ROWS};
 use crate::diacritics::DIACRITICS;
-use crate::kitty::{next_id, placeholder_row_at, Z_BELOW_BG};
+use crate::kitty::{next_id, placeholder_row_at, NUDGES, NUDGE_DELAY, Z_BELOW_BG};
+use crate::link::Link;
 use crate::raster::{render_svg, resize, resize_region, round_colours, Filter, Picture, Raster};
 use crate::term::WinSize;
 use crate::ui::{help_screen, hint_bar, status_bar};
@@ -114,6 +115,8 @@ struct Proxy {
     bg: Background,
     /// Cell grid (columns, rows) of the current virtual placement.
     grid: Option<(u32, u32)>,
+    /// A reduced version shown until the sharp frame arrives.
+    rough: bool,
     /// Part of the picture it shows (x, y, w, h in picture pixels).
     region: (f64, f64, f64, f64),
 }
@@ -167,13 +170,37 @@ fn next_boundary(data: &[u8], from: usize) -> usize {
 /// Write `data` in pieces cut at escape-sequence boundaries, stopping early
 /// when user input arrives. Returns whether it stopped early and the events
 /// read meanwhile (to be handled by the caller).
-fn write_interruptible(data: &[u8]) -> (bool, Vec<Event>) {
+///
+/// With `link`, pieces go out only as fast as the connection drains, so that
+/// little is queued in front of what follows a cancelled transfer.
+fn write_interruptible(data: &[u8], mut link: Option<&mut Link>) -> (bool, Vec<Event>) {
     use std::io::Write;
     let mut evs = Vec::new();
     let mut pos = 0;
     let mut stdout = std::io::stdout().lock();
     while pos < data.len() {
-        let end = next_boundary(data, pos + INTERRUPT_PIECE);
+        let mut piece = INTERRUPT_PIECE;
+        if let Some(l) = link.as_deref_mut() {
+            let visible = l.visible_since().is_some();
+            if !visible && pos > 0 {
+                // tmux dropped a part of it
+                return (true, evs);
+            }
+            if !visible || !l.ready(false) {
+                if crossterm::event::poll(Duration::from_millis(5)).unwrap_or(false) {
+                    evs.extend(crossterm::event::read().ok());
+                }
+                if evs.iter().any(is_input) {
+                    return (true, evs);
+                }
+                continue;
+            }
+            piece = (l.rate() * 0.025).clamp(4e3, 256e3) as usize;
+        }
+        let end = next_boundary(data, pos + piece);
+        if let Some(l) = link.as_deref_mut() {
+            l.wrote(end - pos);
+        }
         if stdout.write_all(&data[pos..end]).is_err() || stdout.flush().is_err() {
             break;
         }
@@ -288,9 +315,9 @@ fn grid_window(grid: f64, avail: f64, center: f64) -> (u32, u32, u32, f64) {
     )
 }
 
-/// Delay before re-sending a placeholder frame's placement, and how often.
-const NUDGE_DELAY: Duration = Duration::from_millis(150);
-const NUDGES: u8 = 2;
+/// Seconds that reduced versions of a picture may take to arrive over ssh,
+/// before the sharp frame.
+const ROUGH: [f64; 2] = [0.2, 0.6];
 
 // Trackpads often emit many scroll events per gesture.
 const WHEEL_STEP: f64 = 1.08;
@@ -375,6 +402,10 @@ struct Viewer<'a> {
     /// When to re-send the placement of a placeholder frame, and how many
     /// more times (see `nudge`).
     nudge_due: Option<(Instant, u8)>,
+    /// The ssh connection the pixels go through.
+    link: Option<Link>,
+    /// How many reduced versions (see `ROUGH`) have been shown.
+    rough_shown: usize,
 }
 
 impl<'a> Viewer<'a> {
@@ -553,6 +584,7 @@ impl<'a> Viewer<'a> {
                     h,
                     bg,
                     grid: None,
+                    rough: false,
                     region: (0.0, 0.0, iw, ih),
                 });
                 return (id, w, h);
@@ -564,8 +596,61 @@ impl<'a> Viewer<'a> {
         if self.pic.svg.is_none() {
             s = s.min(1.0);
         }
-        s = s.min((PROXY_MAX_PIXELS / (iw * ih)).sqrt());
+        s = s.min((self.pixels_in(1.0, PROXY_MAX_PIXELS) / (iw * ih)).sqrt());
         self.upload_proxy(out, (0.0, 0.0, iw, ih), s)
+    }
+
+    /// Pixels the connection carries in `secs`, at most `max`.
+    fn pixels_in(&self, secs: f64, max: f64) -> f64 {
+        // base64 of a photo's PNG
+        const BYTES_PER_PIXEL: f64 = 2.0;
+        self.link.as_ref().map_or(max, |l| {
+            (l.rate() * secs / BYTES_PER_PIXEL).max(40e3).min(max)
+        })
+    }
+
+    /// The seconds the next reduced version may take, if one is due.
+    fn next_rough(&self) -> Option<&f64> {
+        let due = self.link.is_some() && !self.shown && !self.pic.is_animated();
+        ROUGH.get(self.rough_shown).filter(|_| due)
+    }
+
+    /// Over a slow connection, show a version of the picture that arrives
+    /// within about `secs` before the sharp frame. Returns false if the sharp
+    /// frame won't take much longer or it can't be shown.
+    fn show_rough(&mut self, ws: WinSize, secs: f64) -> bool {
+        let (iw, ih) = self.dims();
+        let z = self.zoom.min(1.0);
+        let full = iw * ih * z * z;
+        let px = self.pixels_in(secs, full);
+        if self.link.is_none() || px * 3.0 > full {
+            return false;
+        }
+        let whole = (0.0, 0.0, iw, ih);
+        if self.ctx.kitty.placeholders && self.grid_layout(ws, whole).is_none() {
+            return false;
+        }
+        let mut out = Vec::new();
+        self.upload_proxy(&mut out, whole, (px / (iw * ih)).sqrt());
+        if let Some(p) = &mut self.proxy {
+            p.rough = true;
+        }
+        self.ctx.write(&out);
+        if let Some(l) = &mut self.link {
+            l.wrote(out.len());
+        }
+        self.show_proxy(ws)
+    }
+
+    /// Before the first draw of this view, the previous file is on screen:
+    /// erase what the picture does not cover, and free its images.
+    fn take_screen(&mut self, ws: WinSize, out: &mut Vec<u8>) {
+        if !std::mem::replace(&mut self.drawn, true) && !self.ctx.kitty.placeholders {
+            let rows = ws.rows.saturating_sub(CHROME_ROWS).max(1) as u32;
+            let erase = crate::app::erase_around(rows, ws.cols as u32, None);
+            out.extend_from_slice(erase.as_bytes());
+        }
+        crate::app::replace_previous(self.ctx, out);
     }
 
     /// Render `region` of the picture at scale `s` and upload it as the proxy.
@@ -589,14 +674,12 @@ impl<'a> Viewer<'a> {
             }
             self.spare = self.proxy.take();
             self.on_proxy = false;
-        } else if self.ctx.kitty.placeholders {
-            // Its cells stay on screen while the new pixels are on the way.
+        } else {
+            // It stays on screen while the new pixels are on the way.
             if let Some(old) = self.proxy.take() {
                 self.ctx.kitty.delete(&mut self.replaced, old.id);
             }
             self.on_proxy = false;
-        } else {
-            self.drop_proxy(out);
         }
         let (pw, ph) = (
             (region.2 * s).round().max(1.0) as u32,
@@ -632,10 +715,14 @@ impl<'a> Viewer<'a> {
             Some(c) if raster.ch == 4 => raster.flatten(c),
             _ => raster,
         };
+        let mut raster = raster;
+        if self.link.is_some() && s < self.zoom && !self.ctx.opts.lossless {
+            round_colours(&mut raster, 8);
+        }
         let id = next_id();
         self.ctx
             .kitty
-            .transmit_frame(out, &raster, &format!("a=t,i={id}"), true);
+            .transmit_frame(out, &raster, &format!("a=t,i={id}"), self.link.is_none());
         crate::app::trace(format!(
             "proxy uploaded: {pw}x{ph} of region {:.0}x{:.0}",
             region.2, region.3
@@ -646,6 +733,7 @@ impl<'a> Viewer<'a> {
             h: ph,
             bg: self.bg,
             grid: None,
+            rough: false,
             region,
         });
         (id, pw, ph)
@@ -725,7 +813,7 @@ impl<'a> Viewer<'a> {
         let rx = (self.cx - rw / 2.0).clamp(0.0, iw - rw).floor();
         let ry = (self.cy - rh / 2.0).clamp(0.0, ih - rh).floor();
         let mut s = z.min(1.0);
-        s = s.min((REGION_MAX_PIXELS / (rw * rh)).sqrt());
+        s = s.min((self.pixels_in(1.0, REGION_MAX_PIXELS) / (rw * rh)).sqrt());
         self.upload_proxy(out, (rx, ry, rw, rh), s);
     }
 
@@ -806,6 +894,8 @@ impl<'a> Viewer<'a> {
         self.cells = Some(key);
         self.cache.hide(self.ctx, &mut out);
         self.on_proxy = true;
+        self.take_screen(ws, &mut out);
+        let k = &self.ctx.kitty;
         out.extend_from_slice(self.status(ws).as_bytes());
         let mut end = std::mem::take(&mut self.replaced);
         if self.shown {
@@ -869,6 +959,8 @@ impl<'a> Viewer<'a> {
             self.shown = false;
         }
         self.on_proxy = true;
+        out.append(&mut self.replaced);
+        self.take_screen(ws, &mut out);
         out.extend_from_slice(self.status(ws).as_bytes());
         out.extend_from_slice(b"\x1b[?2026l");
         self.ctx.write(&out);
@@ -1082,6 +1174,15 @@ impl<'a> Viewer<'a> {
             k.delete(&mut out, old_id);
         }
         self.hide_proxy(&mut out);
+        // The sharp frame takes the reduced version's place, also as proxy.
+        let rough = self
+            .proxy
+            .as_ref()
+            .filter(|p| p.rough && full)
+            .map(|p| p.id);
+        if let Some(id) = rough {
+            k.delete(&mut out, id);
+        }
         if self.proxy.as_ref().is_some_and(|p| p.bg != self.bg) {
             self.drop_all_proxies(&mut out);
         }
@@ -1093,7 +1194,7 @@ impl<'a> Viewer<'a> {
         crate::app::trace(format!("render: encoded {} KB", out.len() / 1024));
         let mut evs = Vec::new();
         if interruptible {
-            let (cut, read) = write_interruptible(&out);
+            let (cut, read) = write_interruptible(&out, self.link.as_mut());
             evs = read;
             if cut {
                 // A delete aborts the partial upload (kitty spec); the proxy
@@ -1108,6 +1209,12 @@ impl<'a> Viewer<'a> {
             }
         } else {
             self.ctx.write(&out);
+            if let Some(l) = &mut self.link {
+                l.wrote(out.len());
+            }
+        }
+        if rough.is_some() {
+            self.proxy = None;
         }
         crate::app::trace("render: written");
         self.shown_full = full.then_some((rw, rh, self.bg));
@@ -1195,6 +1302,7 @@ impl<'a> Viewer<'a> {
 
     fn clear(&mut self) {
         let mut out = self.free();
+        self.rough_shown = 0;
         out.extend_from_slice(b"\x1b[0m\x1b[2J");
         self.ctx.write(&out);
     }
@@ -1235,6 +1343,8 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
         shown_full: None,
         cells: None,
         nudge_due: None,
+        link: Link::remote(&ctx.kitty),
+        rough_shown: 0,
     };
     // With inline pixels (ssh, tmux), zoom / pan by re-placing an uploaded proxy (pointless for
     // animations, which re-send every frame anyway).
@@ -1282,6 +1392,11 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     settle
                 };
                 v.hq_due = Some(Instant::now() + delay);
+            } else if let Some(&secs) = v.next_rough() {
+                v.rough_shown += 1;
+                v.show_rough(ws, secs);
+                // the next version, unless there is input
+                v.hq_due = Some(Instant::now());
             } else {
                 // While zooming / dragging, draw with a fast filter; refine when idle.
                 let fast = !v.inline && interactive && v.last_render > Duration::from_millis(20);
@@ -1340,13 +1455,17 @@ pub fn run(ctx: &Ctx, pic: Picture, name: &str, meta: String, pos: (usize, usize
                     // frame yet (locally it is cheap, and cancelled by the
                     // next drag step anyway).
                     v.hq_due = Some(now + settle);
-                } else if !v.on_proxy || v.needs_refine() {
+                } else if !v.on_proxy || v.needs_refine() || v.next_rough().is_some() {
                     dirty = true;
                     refine = v.inline;
                 }
             }
             if let Some(t) = v.next_frame {
-                if now >= t && !v.paused && !v.help {
+                let held = now >= t && v.link.as_mut().is_some_and(|l| !l.ready(false));
+                if held {
+                    // earlier frames are still on their way
+                    v.next_frame = Some(now + Duration::from_millis(15));
+                } else if now >= t && !v.paused && !v.help {
                     v.frame = (v.frame + 1) % v.pic.frames.len();
                     v.next_frame =
                         Some(t.max(now - Duration::from_millis(200)) + v.pic.frames[v.frame].delay);

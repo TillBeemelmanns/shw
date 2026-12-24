@@ -629,7 +629,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
     let mut entering = Some(Instant::now());
     let mut pacer = pace::Pacer::new(remote, &ctx.kitty);
     let mut out = Vec::new();
-    pacer.probe(&ctx.kitty, &mut out, false, Instant::now());
+    pacer.probe(&ctx.kitty, &mut out, None, Instant::now());
     ctx.write(&out);
 
     let nav = loop {
@@ -719,13 +719,20 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     data: f,
                 };
                 let scale = pacer.scale();
-                let smaller = (scale < 0.97).then(|| {
+                let mut smaller = (scale < 0.97).then(|| {
                     let dim = |v: u32| ((v as f64 * scale).round() as u32).max(2);
                     crate::raster::resize(&raster, dim(pipe.fw), dim(pipe.fh))
                 });
+                if let Some(f) = smaller.as_mut().filter(|_| !ctx.opts.lossless) {
+                    if pacer.coarse() {
+                        crate::raster::round_colours(f, 8);
+                    }
+                }
                 let sent = smaller.as_ref().unwrap_or(&raster);
                 let new_id = ids[1 - cur];
                 let k = &ctx.kitty;
+                // bytes of pixels, without the cells
+                let mut size = 0;
                 if k.placeholders {
                     k.transmit_frame(
                         &mut out,
@@ -733,6 +740,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                         &format!("a=T,U=1,i={new_id},c={},r={}", lay.cols, lay.rows),
                         true,
                     );
+                    size = out.len();
                     for r in 0..lay.rows {
                         out.extend_from_slice(
                             format!(
@@ -748,7 +756,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                     out.extend_from_slice(
                         format!("\x1b[{};{}H", lay.row + 1, lay.col + 1).as_bytes(),
                     );
-                    let size = if lay.scaled || smaller.is_some() {
+                    let cells = if lay.scaled || smaller.is_some() {
                         format!(",c={},r={}", lay.cols, lay.rows)
                     } else {
                         String::new()
@@ -757,7 +765,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                         &mut out,
                         sent,
                         &format!(
-                            "a=T,i={new_id},p=1,X={},Y={},C=1{size},{}",
+                            "a=T,i={new_id},p=1,X={},Y={},C=1{cells},{}",
                             lay.xo,
                             lay.yo,
                             crate::kitty::Z_BELOW_BG
@@ -765,12 +773,15 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
                         true,
                     );
                 }
+                if !k.placeholders {
+                    size = out.len();
+                }
                 // With placeholders the previous frame stays until its id is
                 // reused: tmux passes a delete on before it redraws the cells.
                 if shown && !k.placeholders {
                     k.delete(&mut out, ids[cur]);
                 }
-                pacer.probe(k, &mut out, true, Instant::now());
+                pacer.probe(k, &mut out, Some(size), Instant::now());
                 cur = 1 - cur;
                 shown = true;
                 if let Some(old) = last_frame.replace(raster.data) {
@@ -810,7 +821,7 @@ pub fn run(ctx: &Ctx, path: &str, name: &str, pos: (usize, usize)) -> Result<Nav
 
         if !help && (!clock.paused || step) && pacer.retry_due(Instant::now()) {
             let mut out = Vec::new();
-            pacer.probe(&ctx.kitty, &mut out, false, Instant::now());
+            pacer.probe(&ctx.kitty, &mut out, None, Instant::now());
             ctx.write(&out);
         }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::Ctx;
 use crate::doc::{Doc, DocImage};
-use crate::kitty::{next_id, Upload};
+use crate::kitty::{next_id, Upload, NUDGES, NUDGE_DELAY};
 use crate::link::Link;
 use crate::raster::{resize_region, round_colours, Filter, Raster};
 
@@ -58,6 +58,8 @@ pub struct Streamer {
     cut_off: Option<u32>,
     /// Images to free, and from when on.
     retired: Vec<(Instant, u32)>,
+    /// Images whose placement is sent again, when, and how often still.
+    nudges: Vec<(Instant, u32, u8)>,
     scrolled: Option<Instant>,
     /// Whether anything is left to do.
     pending: bool,
@@ -169,7 +171,8 @@ fn encode(ctx: &Ctx, raster: &Arc<Raster>, px: u64, (cols, rows): (u32, u32)) ->
         round_colours(&mut small, 4);
         img = &small;
     }
-    ctx.kitty.upload(img, &format!("a=T,U=1,c={cols},r={rows}"))
+    ctx.kitty
+        .upload(img, &format!("a=T,U=1,p=1,c={cols},r={rows}"))
 }
 
 /// End the unfinished transfer of image `id`: its data is incomplete, so the
@@ -196,6 +199,7 @@ impl Streamer {
             current: None,
             cut_off: None,
             retired: Vec::new(),
+            nudges: Vec::new(),
             scrolled: None,
             pending: true,
         })
@@ -233,7 +237,8 @@ impl Streamer {
             return Some(Duration::from_millis(5));
         }
         let now = Instant::now();
-        let due = self.retired.iter().map(|r| r.0).min();
+        let nudge = self.nudges.iter().map(|n| n.0);
+        let due = self.retired.iter().map(|r| r.0).chain(nudge).min();
         let rest = self.scrolled.map(|t| t + REST).filter(|&t| t > now);
         let next = due.into_iter().chain(rest).min()?;
         Some(next.saturating_duration_since(now) + Duration::from_millis(1))
@@ -334,6 +339,7 @@ impl Streamer {
                 due > now
             });
             self.evict(ctx, doc, screen, &mut out);
+            self.nudge(ctx, doc, &mut out);
         }
 
         // Encode one version ahead of the one being sent.
@@ -385,6 +391,8 @@ impl Streamer {
                     }
                     (im.id, im.sent, im.shown) = (c.id, true, c.px);
                     im.at = Some(Instant::now());
+                    self.nudges
+                        .push((Instant::now() + NUDGE_DELAY, c.id, NUDGES));
                     changed = true;
                 } else {
                     self.retire(c.id);
@@ -396,6 +404,26 @@ impl Streamer {
             self.link.wrote(out.len());
         }
         changed
+    }
+
+    /// Send the placement of new pictures again (a few bytes): Ghostty can
+    /// leave cells blank that were drawn while it still decoded the image,
+    /// until something makes it redraw them.
+    fn nudge(&mut self, ctx: &Ctx, doc: &Doc, out: &mut Vec<u8>) {
+        let now = Instant::now();
+        self.nudges.retain_mut(|(due, id, n)| {
+            if *due > now {
+                return true;
+            }
+            let Some(im) = doc.images.iter().find(|im| im.sent && im.id == *id) else {
+                return false;
+            };
+            let keys = format!("a=p,U=1,i={id},p=1,c={},r={},q=2", im.cols, im.rows);
+            ctx.kitty.cmd(out, &keys);
+            *due = now + NUDGE_DELAY * 3;
+            *n -= 1;
+            *n > 0
+        });
     }
 
     /// Free the pictures farthest from the screen when they take up too much

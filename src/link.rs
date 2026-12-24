@@ -7,12 +7,18 @@
 //! without asking the terminal, whose answers would go astray inside tmux.
 
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::kitty::Kitty;
+
 /// How often tmux is asked for its client and whether the pane is on screen.
 const ASK: Duration = Duration::from_millis(250);
+/// How often the round trip time is looked up.
+const MEASURE: Duration = Duration::from_secs(5);
+/// Round trip time assumed until known, in seconds.
+const START_RTT: f64 = 0.05;
 /// Speed assumed until measured, in bytes per second.
 const START_RATE: f64 = 500e3;
 /// Speed assumed where the send queue can't be read.
@@ -54,20 +60,41 @@ fn read_queue(ports: Ports) -> Option<(u64, u64)> {
         .find_map(|p| parse_queue(&std::fs::read_to_string(p).ok()?, ports))
 }
 
-#[derive(Clone, Copy, Default)]
-struct Client {
-    ports: Option<Ports>,
-    /// tmux drops graphics of panes that are not on screen.
-    visible: bool,
-    /// When it became visible.
-    since: Option<Instant>,
+/// The connection's round trip time in seconds, without queueing: the kernel
+/// knows it, and `ss` shows it to everyone.
+fn ask_rtt((local, remote): Ports) -> Option<f64> {
+    let out = Command::new("ss")
+        .args(["-tinH", "state", "established"])
+        .arg(format!("( sport = :{local} and dport = :{remote} )"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_rtt(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Follows the tmux client in the background: it may detach, and attach again
-/// from elsewhere.
+fn parse_rtt(s: &str) -> Option<f64> {
+    let ms = s
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("minrtt:"))?;
+    Some((ms.parse::<f64>().ok()? / 1e3).min(1.0))
+}
+
+#[derive(Clone, Copy)]
+struct Client {
+    ports: Option<Ports>,
+    /// Since when graphics reach the terminal: tmux drops those of panes
+    /// that are not on screen.
+    visible: Option<Instant>,
+    /// Round trip time in seconds.
+    rtt: f64,
+}
+
+/// Follows the connection in the background. A tmux client may detach, and
+/// attach again from elsewhere.
 struct Watch {
     client: Arc<Mutex<Client>>,
-    /// Someone wants to know: otherwise tmux is left alone.
+    /// Someone wants to know: otherwise nothing is asked.
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -99,27 +126,46 @@ fn ask_tmux(pane: &str) -> Option<(Option<Ports>, bool)> {
 }
 
 impl Watch {
-    fn start(pane: String) -> Watch {
+    /// `pane`: the tmux pane shw runs in.
+    fn start(pane: Option<String>, ports: Option<Ports>) -> Watch {
         let w = Watch {
-            client: Arc::default(),
+            client: Arc::new(Mutex::new(Client {
+                ports,
+                visible: pane.is_none().then(Instant::now),
+                rtt: START_RTT,
+            })),
             active: Arc::new(AtomicBool::new(true)),
             stop: Arc::default(),
         };
         let (client, active, stop) = (w.client.clone(), w.active.clone(), w.stop.clone());
         std::thread::spawn(move || {
+            let mut ports = ports;
+            let mut measured: Option<Instant> = None;
             while !stop.load(Ordering::Relaxed) {
                 if active.load(Ordering::Relaxed) {
-                    // a tmux that can't be asked is assumed to show the pane
-                    let (ports, visible) = ask_tmux(&pane).unwrap_or((None, true));
-                    let mut c = client.lock().unwrap();
-                    c.ports = ports;
-                    c.visible = visible;
-                    c.since = visible.then(|| c.since.unwrap_or_else(Instant::now));
+                    if let Some(pane) = &pane {
+                        // a tmux that can't be asked is assumed to show the pane
+                        let visible;
+                        (ports, visible) = ask_tmux(pane).unwrap_or((None, true));
+                        let mut c = client.lock().unwrap();
+                        c.ports = ports;
+                        c.visible = visible.then(|| c.visible.unwrap_or_else(Instant::now));
+                    }
+                    if measured.is_none_or(|t| t.elapsed() > MEASURE) {
+                        measured = Some(Instant::now());
+                        if let Some(rtt) = ports.and_then(ask_rtt) {
+                            client.lock().unwrap().rtt = rtt;
+                        }
+                    }
                 }
                 std::thread::park_timeout(ASK);
             }
         });
         w
+    }
+
+    fn client(&self) -> Client {
+        *self.client.lock().unwrap()
     }
 }
 
@@ -129,9 +175,11 @@ impl Drop for Watch {
     }
 }
 
+/// The speed measured last, for the next view.
+static LAST_RATE: AtomicU64 = AtomicU64::new(START_RATE as u64);
+
 pub struct Link {
-    ports: Option<Ports>,
-    watch: Option<Watch>,
+    watch: Watch,
     /// Bytes per second the connection carries, as far as known.
     rate: f64,
     /// Measurement in progress: its start, the queue then, bytes sent since.
@@ -148,14 +196,18 @@ impl Link {
         let pane = pane.filter(|_| tmux && std::env::var_os("TMUX").is_some());
         let connection = std::env::var("SSH_CONNECTION").unwrap_or_default();
         Link {
-            ports: parse_connection(&connection),
-            watch: pane.map(Watch::start),
-            rate: START_RATE,
+            watch: Watch::start(pane, parse_connection(&connection)),
+            rate: LAST_RATE.load(Ordering::Relaxed) as f64,
             from: Instant::now(),
             queued: 0,
             sent: 0,
             last_write: None,
         }
+    }
+
+    /// For views that send pixels over ssh; `None` for all others.
+    pub fn remote(k: &Kitty) -> Option<Link> {
+        (k.network && k.inline()).then(|| Link::new(k.tmux))
     }
 
     pub fn rate(&self) -> f64 {
@@ -164,25 +216,28 @@ impl Link {
 
     /// Ask tmux about its client only while there is something to send.
     pub fn set_active(&self, active: bool) {
-        if let Some(w) = &self.watch {
-            w.active.store(active, Ordering::Relaxed);
-        }
+        self.watch.active.store(active, Ordering::Relaxed);
     }
 
     /// Since when graphics reach the terminal; `None` while tmux drops them.
     pub fn visible_since(&self) -> Option<Instant> {
-        match &self.watch {
-            Some(w) => w.client.lock().unwrap().since,
-            None => Some(self.from),
-        }
+        self.watch.client().visible
     }
 
     fn queue(&self) -> Option<(u64, u64)> {
-        let ports = match &self.watch {
-            Some(w) => w.client.lock().unwrap().ports,
-            None => self.ports,
-        };
-        read_queue(ports?)
+        read_queue(self.watch.client().ports?)
+    }
+
+    /// Whether the send queue can be read, waiting shortly for tmux's answer.
+    pub fn measurable(&self) -> bool {
+        let start = Instant::now();
+        while self.queue().is_none() {
+            if start.elapsed() > Duration::from_millis(60) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        true
     }
 
     /// Note that `bytes` were written.
@@ -211,10 +266,13 @@ impl Link {
             return due <= now + Duration::from_millis(50);
         };
         self.measure(queue, now);
+        // The queue includes what is on its way for one round trip: less
+        // than that would leave the connection idle.
+        let flying = self.rate * self.watch.client().rtt;
         let limit = if busy {
-            (self.rate * 0.04).max(10e3)
+            flying + (self.rate * 0.04).max(10e3)
         } else {
-            (self.rate * 0.12).max(24e3).min(window as f64 + 32e3)
+            (flying + (self.rate * 0.12).max(24e3)).min(window as f64 + 32e3)
         };
         (queue as f64) < limit
     }
@@ -233,6 +291,7 @@ impl Link {
             return;
         }
         self.rate = self.rate.clamp(20e3, 200e6);
+        LAST_RATE.store(self.rate as u64, Ordering::Relaxed);
         (self.from, self.queued, self.sent) = (now, queue, 0);
     }
 }
@@ -253,11 +312,14 @@ mod tests {
    1: 0100000A:0016 0200000A:F1B6 01 00012000:00000000 01:00000014 00000000     0        0 2 4 0 24 4 31 20 18\n";
         assert_eq!(parse_queue(table, (22, 61878)), Some((0x12000, 20 * 1448)));
         assert_eq!(parse_queue(table, (22, 1)), None);
+        let ss = "0 72 10.0.0.1:22 10.0.0.2:61878\n\t cubic rto:241 rtt:40.268/12.427 minrtt:32.5 snd_wnd:131072\n";
+        assert_eq!(parse_rtt(ss), Some(0.0325));
     }
 
     #[test]
     fn measures_the_rate() {
         let mut l = Link::new(false);
+        l.rate = START_RATE;
         let t = Instant::now();
         (l.from, l.sent) = (t, 300_000);
         // 100 kB of 300 kB are still queued after a second

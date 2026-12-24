@@ -223,7 +223,8 @@ shw README.md
 **Image quality.** For downscaled still images, shw resizes the original in one Lanczos pass
 and rounds RGB values by at most 2 out of 255 to improve PNG compression. Use `--lossless`
 or `export SHW_LOSSLESS=true` to keep exact resized colours. Alpha and views at 100% zoom
-or higher retain full precision.
+or higher retain full precision. On a slow connection a reduced version shows first and is
+replaced by the sharp one; a key press cancels the transfer.
 
 **Zoom and pan.** Press `1` for actual pixels or `2` for 200% zoom. Drag or use `h j k l` to
 pan. The terminal moves the preview immediately, then shw sends sharper detail when you
@@ -242,8 +243,10 @@ background loading needs a terminal with Unicode placeholders (kitty, Ghostty).
 **Video.** The terminal scales up frames sent at up to 640×360 and 30 fps. shw holds back new
 frames while earlier ones are still on their way, and lowers the resolution to fit the
 connection, so a slow link drops frames instead of queueing them in front of your other tmux
-panes. Outside tmux the terminal confirms each frame; inside tmux shw watches how full tmux's
-output to the terminal is, since the terminal's answers would end up in whichever pane is active. Audio defaults to off.
+panes. Outside tmux the terminal confirms each frame; inside tmux, where its answers would end
+up in whichever pane is active, shw reads the ssh connection's send queue on Linux, or else
+watches how full tmux's output is. On slow connections frames use coarser colours, unless
+`--lossless` is set. Audio defaults to off.
 
 ### Using tmux
 

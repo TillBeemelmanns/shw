@@ -6,6 +6,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -169,8 +170,15 @@ pub fn shm_unlink(name: &str) {
     }
 }
 
+/// Delay before the placement of placeholder cells is sent again, and how
+/// often (see `Viewer::nudge`).
+pub const NUDGE_DELAY: Duration = Duration::from_millis(150);
+pub const NUDGES: u8 = 2;
+
 /// Bytes of escape sequences sent in one tmux passthrough sequence.
 const TMUX_BATCH: usize = 256 * 1024;
+/// The same over ssh, where a transfer can be cancelled between two of them.
+const REMOTE_BATCH: usize = 24 * 1024;
 
 /// OSC 22: show the arrow pointer.
 pub const ARROW_POINTER: &str = "\x1b]22;default\x1b\\";
@@ -330,7 +338,12 @@ impl Kitty {
                 continue;
             }
             batch.push_str(&esc);
-            if batch.len() >= TMUX_BATCH || m == 0 {
+            let full = if self.network {
+                REMOTE_BATCH
+            } else {
+                TMUX_BATCH
+            };
+            if batch.len() >= full || m == 0 {
                 out.extend_from_slice(tmux_wrap_arrow(&batch).as_bytes());
                 batch.clear();
             }
