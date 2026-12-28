@@ -1862,6 +1862,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "syntect",
+ "tiff",
  "two-face",
  "unicode-width",
  "ureq",
