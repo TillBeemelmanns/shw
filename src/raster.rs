@@ -570,6 +570,12 @@ fn decode_raster(data: &[u8], fmt: ImageFormat) -> Result<Picture> {
         });
     }
 
+    if fmt == ImageFormat::Tiff {
+        if let Some(raster) = decode_ycbcr_tiff(data)? {
+            return Ok(still_picture(raster, format));
+        }
+    }
+
     let mut reader = ImageReader::with_format(Cursor::new(data), fmt);
     reader.no_limits();
     let mut decoder = reader.into_decoder().context("unsupported image")?;
@@ -578,8 +584,11 @@ fn decode_raster(data: &[u8], fmt: ImageFormat) -> Result<Picture> {
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    let raster = Raster::from_dynamic(img);
-    Ok(Picture {
+    Ok(still_picture(Raster::from_dynamic(img), format))
+}
+
+fn still_picture(raster: Raster, format: String) -> Picture {
+    Picture {
         width: raster.w,
         height: raster.h,
         frames: vec![Frame {
@@ -588,7 +597,52 @@ fn decode_raster(data: &[u8], fmt: ImageFormat) -> Result<Picture> {
         }],
         svg: None,
         format,
-    })
+    }
+}
+
+/// 8-bit YCbCr TIFFs (JPEG-compressed GeoTIFFs, typically), which the image
+/// crate rejects. None for every other TIFF.
+fn decode_ycbcr_tiff(data: &[u8]) -> Result<Option<Raster>> {
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+    let Ok(decoder) = Decoder::new(Cursor::new(data)) else {
+        return Ok(None);
+    };
+    let mut decoder = decoder.with_limits(Limits::unlimited());
+    if !matches!(decoder.colortype(), Ok(tiff::ColorType::YCbCr(8))) {
+        return Ok(None);
+    }
+    let (w, h) = decoder.dimensions().context("unsupported image")?;
+    let orientation = decoder
+        .find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)
+        .ok()
+        .flatten()
+        .and_then(image::metadata::Orientation::from_exif);
+    let DecodingResult::U8(mut pixels) = decoder.read_image().context("failed to decode image")?
+    else {
+        return Err(anyhow!("failed to decode image"));
+    };
+    for p in pixels.as_chunks_mut::<3>().0 {
+        *p = ycbcr_to_rgb(*p);
+    }
+    let rgb = image::RgbImage::from_raw(w, h, pixels).context("failed to decode image")?;
+    let mut img = DynamicImage::ImageRgb8(rgb);
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Ok(Some(Raster::from_dynamic(img)))
+}
+
+/// Full-range BT.601, as used by JPEG.
+fn ycbcr_to_rgb([y, cb, cr]: [u8; 3]) -> [u8; 3] {
+    // 16.16 fixed point
+    let y = ((y as i32) << 16) + (1 << 15);
+    let (cb, cr) = (cb as i32 - 128, cr as i32 - 128);
+    [
+        y + 91_881 * cr,
+        y - 22_554 * cb - 46_802 * cr,
+        y + 116_130 * cb,
+    ]
+    .map(|v| (v >> 16).clamp(0, 255) as u8)
 }
 
 /// Fallback for formats the image crate cannot decode (HEIC, AVIF, JXL, RAW, ...):
@@ -1045,5 +1099,36 @@ mod tests {
     fn parses_svg_text_with_font_resolver() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><text x="0" y="8">text</text></svg>"#;
         assert!(parse_svg(svg, None).is_ok());
+    }
+
+    #[test]
+    fn decodes_ycbcr_tiff() {
+        // uncompressed 2x1, no chroma subsampling: a red and a white pixel
+        let tags: [(u16, u16, u32); 9] = [
+            (256, 3, 2),   // width
+            (257, 3, 1),   // height
+            (258, 3, 8),   // bits per sample (all three)
+            (262, 3, 6),   // YCbCr
+            (273, 4, 122), // strip offset, right after the IFD
+            (277, 3, 3),   // samples per pixel
+            (278, 3, 1),   // rows per strip
+            (279, 4, 6),   // strip bytes
+            (530, 3, 0x0001_0001),
+        ];
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        data.extend((tags.len() as u16).to_le_bytes());
+        for (tag, kind, value) in tags {
+            data.extend(tag.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            let count = if tag == 530 { 2u32 } else { 1 };
+            data.extend(count.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0; 4]); // no further IFD
+        assert_eq!(data.len(), 122);
+        data.extend([76, 85, 255, 255, 128, 128]);
+        let pic = decode(&data, "x.tif", None).unwrap();
+        assert_eq!((pic.width, pic.height), (2, 1));
+        assert_eq!(pic.frames[0].raster.data, [254, 0, 0, 255, 255, 255]);
     }
 }
